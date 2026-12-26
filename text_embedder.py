@@ -40,11 +40,42 @@ class TextEmbedder:
         self.output_name = self.session.get_outputs()[0].name
 
         self.tokenizer = Tokenizer.from_file(TEXT_EMBED_TOKENIZER_PATH)
-        self.tokenizer.enable_truncation(max_length=TEXT_EMBED_MAX_LEN)
-        pad_id = self.tokenizer.token_to_id("<pad>")
-        if pad_id is None:
-            pad_id = 0
-        self.tokenizer.enable_padding(pad_id=pad_id, pad_token="<pad>")
+        # tokenizers 1.0 起 Tokenizer 只负责配置，编码要用 tokenizer.compile()
+        # 返回的 CompiledTokenizer；0.x 直接在 Tokenizer 上 encode_batch。
+        # 这里做兼容，两代 API 都能跑。
+        self._encoder = (self.tokenizer.compile()
+                         if hasattr(self.tokenizer, "compile") else self.tokenizer)
+
+        # pad token id 优先从词表取（XLM-R 的 <pad>=1）；取不到用 0
+        # （attention_mask 会把 pad 位屏蔽，pooling 与注意力都不受 pad id 影响）
+        pad_id = 0
+        try:
+            for obj in (self._encoder, self.tokenizer):
+                if hasattr(obj, "token_to_id"):
+                    pid = obj.token_to_id("<pad>")
+                    if pid is not None:
+                        pad_id = int(pid)
+                        break
+        except Exception:
+            pass
+        self._pad_id = pad_id
+
+        # 序列结束符 id（XLM-R 为 </s>=2）。手动截断时保留它，与 tokenizers
+        # 自带的 truncation（截断后仍补 EOS）保持一致。
+        self._eos_id = None
+        for obj in (self.tokenizer, self._encoder):
+            if not hasattr(obj, "token_to_id"):
+                continue
+            for tok in ("</s>", "<|endoftext|>", "<eos>"):
+                try:
+                    tid = obj.token_to_id(tok)
+                except Exception:
+                    tid = None
+                if tid is not None:
+                    self._eos_id = int(tid)
+                    break
+            if self._eos_id is not None:
+                break
 
         self._lock = threading.Lock()
 
@@ -58,11 +89,40 @@ class TextEmbedder:
                 f"请检查模型文件或修改 config.py"
             )
 
+    def _encode(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
+        """分词 → (input_ids, attention_mask)，自己做截断 + 右侧 padding。
+
+        不依赖 enable_truncation / enable_padding（tokenizers 1.0 已删除），
+        0.x 与 1.0 行为一致。
+        """
+        encs = self._encoder.encode_batch(texts)
+        max_len = max(1, min(max(len(e.ids) for e in encs), TEXT_EMBED_MAX_LEN))
+
+        n = len(encs)
+        input_ids = np.full((n, max_len), self._pad_id, dtype=np.int64)
+        attention_mask = np.zeros((n, max_len), dtype=np.int64)
+        for i, e in enumerate(encs):
+            full = list(e.ids)
+            if len(full) > max_len:
+                # 截断时保留末尾的 EOS（与 tokenizers 自带 truncation 一致）
+                if self._eos_id is not None and full[-1] == self._eos_id:
+                    ids = full[:max_len - 1] + [self._eos_id]
+                else:
+                    ids = full[:max_len]
+            else:
+                ids = full
+            k = len(ids)
+            input_ids[i, :k] = ids
+            mask = getattr(e, "attention_mask", None)
+            if mask is None:
+                attention_mask[i, :k] = 1
+            else:
+                attention_mask[i, :k] = list(mask)[:max_len]
+        return input_ids, attention_mask
+
     def _run(self, texts: list[str]) -> np.ndarray:
         """分词 → ONNX 推理 → mean pooling → L2 归一化"""
-        encs = self.tokenizer.encode_batch(texts)
-        input_ids = np.array([e.ids for e in encs], dtype=np.int64)
-        attention_mask = np.array([e.attention_mask for e in encs], dtype=np.int64)
+        input_ids, attention_mask = self._encode(texts)
 
         feed = {}
         for name in self.input_names:
