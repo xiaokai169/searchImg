@@ -257,3 +257,81 @@ FLASK_DEBUG = False
 # ========== 并发保护 ==========
 MAX_CONCURRENT_REQUESTS = 10      # 最大并发请求数，超出返回 503
 REQUEST_TIMEOUT = 30              # 单个请求最大处理时间（秒）
+
+# ========== 文本搜索（第二档：关键词 + 向量混合检索） ==========
+# 链路: 商城 MySQL 商品表 ──text_sync.py──▶ Meilisearch（文本索引 + userProvided 向量）
+#       用户输入 query ──/api/text_search──▶ 查 Meilisearch 混合检索（关键词 + 向量）
+#
+# Meilisearch 独立部署（同服务器 127.0.0.1:7700），图搜服务只做 HTTP 调用。
+MEILI_URL = os.environ.get("MEILI_URL", "http://127.0.0.1:7700")
+MEILI_MASTER_KEY = os.environ.get("MEILI_MASTER_KEY", "")
+MEILI_PRODUCTS_INDEX = os.environ.get("MEILI_PRODUCTS_INDEX", "products")
+
+# 文本 embedding 模型（download_text_model.py 下载到 models/）
+# 默认 multilingual-e5-small: 384维, 中英跨语言（中文 query 可匹配英文商品标题）, CPU 可跑
+TEXT_EMBED_MODEL_PATH = os.path.join(MODELS_DIR, "text_embedding.onnx")
+TEXT_EMBED_TOKENIZER_PATH = os.path.join(MODELS_DIR, "text_embedding_tokenizer.json")
+TEXT_EMBED_DIM = 384
+TEXT_EMBED_MAX_LEN = 128          # 商品标题截断长度
+TEXT_EMBED_BATCH_SIZE = 32        # 同步时一批算多少条向量
+TEXT_EMBED_NUM_THREADS = 1        # 留核给图搜/系统
+# E5 系列模型要求的前缀（query 与文档用不同前缀，不能省）
+TEXT_EMBED_QUERY_PREFIX = "query: "
+TEXT_EMBED_PASSAGE_PREFIX = "passage: "
+
+# 混合检索中向量语义的权重（0=纯关键词, 1=纯向量, 0.5=各半）
+TEXT_SEARCH_SEMANTIC_RATIO = 0.5
+
+# 品类共识过滤（解决"标题带关键词但实为无关品类"的关键词堆砌）
+# 做法同图搜的共识重排：用首轮 top-N 结果按 category_id / category_name 投票，
+# 找出占比 >= MIN_SHARE 的主导类目，再带类目过滤重查。
+#
+# ⚠️ 默认关闭：实测 Arab-Bee 数据的类目不可靠 —— 同一类商品散在多个类目
+# （无人机分布在 Industrial Manufacturing / Electronics & Appliances /
+#  Camera, Photo & Accessories / Agricultural Machinery 四个类目，38 个无人机
+#  商品被切到只剩 17 个）。只有商城自己的类目树干净时才建议打开。
+# 单次请求可用接口参数 category_consensus=1/0 强制开/关（不用改配置重启）。
+TEXT_SEARCH_CATEGORY_CONSENSUS = False
+TEXT_SEARCH_CATEGORY_CONSENSUS_TOP_N = 10      # 用前多少条结果投票
+TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE = 0.5  # 主导类目最低占比（平票时两个类目都保留）
+
+# 同义词（写入 Meilisearch synonyms，自动做对称展开）。
+# 中文 query ↔ 英文标题是这个库的主要跨语言场景，按需补充
+TEXT_SEARCH_SYNONYMS = {
+    "无人机": ["drone", "drones", "uav", "quadcopter"],
+    "耳机": ["earphone", "earphones", "headphone", "headphones", "earbuds"],
+    "充电宝": ["power bank", "powerbank"],
+    "手机壳": ["phone case"],
+}
+
+# 商城 MySQL（text_sync.py 用；连接信息走环境变量，不写死在代码里）
+MALL_DB_HOST = os.environ.get("MALL_DB_HOST", "127.0.0.1")
+MALL_DB_PORT = int(os.environ.get("MALL_DB_PORT", "3306"))
+MALL_DB_USER = os.environ.get("MALL_DB_USER", "")
+MALL_DB_PASSWORD = os.environ.get("MALL_DB_PASSWORD", "")
+MALL_DB_NAME = os.environ.get("MALL_DB_NAME", "")
+
+# 从商城 MySQL 读取商品的 SQL。
+# 返回列别名必须是（带 * 的必须有，其余可缺省）:
+#   id*, title*, title_cn, keywords, category_id, category_name,
+#   price, stock, image, sales, created_at
+# ⚠️ 下面只是默认假设（表 products / categories），请按你们实际表名/列名改，
+#    或设置环境变量 MALL_PRODUCT_SQL 覆盖（不用改代码）
+MALL_PRODUCT_SQL = os.environ.get("MALL_PRODUCT_SQL", """
+    SELECT
+        p.id          AS id,
+        p.name        AS title,
+        p.name_cn     AS title_cn,
+        p.keywords    AS keywords,
+        p.category_id AS category_id,
+        c.name        AS category_name,
+        p.price       AS price,
+        p.stock       AS stock,
+        p.cover_image AS image,
+        p.sales       AS sales,
+        p.created_at  AS created_at
+    FROM products p
+    LEFT JOIN categories c ON c.id = p.category_id
+    WHERE p.status = 1
+    ORDER BY p.id
+""")

@@ -601,6 +601,62 @@ def api_save_index():
         return jsonify({"code": -1, "msg": str(ex)}), 500
 
 
+# ==================== 文本搜索（第二档：关键词 + 向量混合检索） ====================
+
+def _parse_bool(value):
+    """表单/查询参数转 bool；None 表示交给下游默认值"""
+    if value is None or value == '':
+        return None
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+@app.route('/api/text_search', methods=['POST', 'GET'])
+@_guard
+def api_text_search():
+    """文字搜商品：Meilisearch 混合检索（关键词 + embedding 向量）
+
+    参数: q* 搜索词; limit(默认20, 最大50); page(默认1);
+          category_id / category_name / price_min / price_max / in_stock 过滤;
+          sort(price_asc|price_desc|sales_desc|newest 或 price:asc 等);
+          semantic_ratio(0=纯关键词, 1=纯向量, 默认 config.TEXT_SEARCH_SEMANTIC_RATIO)
+    """
+    try:
+        src = request.args if request.method == 'GET' else (
+            request.get_json(silent=True) or request.form
+        )
+        q = str(src.get('q') or '').strip()
+        if not q:
+            return jsonify({"code": -1, "msg": "缺少搜索词 q"}), 400
+        try:
+            limit = int(src.get('limit', 20) or 20)
+            page = int(src.get('page', 1) or 1)
+            raw_ratio = src.get('semantic_ratio')
+            semantic_ratio = float(raw_ratio) if raw_ratio not in (None, '') else None
+        except (TypeError, ValueError):
+            return jsonify({"code": -1, "msg": "limit / page / semantic_ratio 参数非法"}), 400
+
+        from text_search import search as text_search_fn
+        try:
+            data = text_search_fn(
+                q, limit=limit, page=page,
+                category_id=src.get('category_id'),
+                category_name=src.get('category_name'),
+                price_min=src.get('price_min'),
+                price_max=src.get('price_max'),
+                in_stock=src.get('in_stock'),
+                sort=src.get('sort') or None,
+                semantic_ratio=semantic_ratio,
+                use_category_consensus=_parse_bool(src.get('category_consensus')),
+            )
+        except ValueError as ve:
+            return jsonify({"code": -1, "msg": str(ve)}), 400
+        return jsonify({"code": 0, "data": data})
+    except Exception as ex:
+        return jsonify({"code": -1, "msg": str(ex)}), 500
+
+
 # ==================== Web 搜索界面 ====================
 
 _HTML = """<!DOCTYPE html>

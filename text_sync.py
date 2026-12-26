@@ -1,0 +1,381 @@
+"""
+商城商品 → Meilisearch 同步（文本搜索第二档）
+从商城 MySQL 商品表读数据 → 拼搜索文档 + 算 embedding 向量 → 写入 Meilisearch
+
+用法:
+  python text_sync.py                # 全量重建（临时索引构建完成后原子切换，线上不中断）
+  python text_sync.py --ids 1,2,3    # 增量更新指定商品（改标题/价格/库存后调用）
+  python text_sync.py --delete 4,5   # 删除指定商品
+
+依赖环境变量（或直接改 config.py）:
+  MALL_DB_HOST / MALL_DB_PORT / MALL_DB_USER / MALL_DB_PASSWORD / MALL_DB_NAME
+  MALL_PRODUCT_SQL   （按实际表名/列名改，需返回约定别名列，见 config.py）
+  MEILI_URL / MEILI_MASTER_KEY
+"""
+import argparse
+import os
+import sys
+import time
+from datetime import datetime
+
+import requests
+
+from config import (
+    MALL_DB_HOST, MALL_DB_PORT, MALL_DB_USER, MALL_DB_PASSWORD, MALL_DB_NAME,
+    MALL_PRODUCT_SQL, MEILI_PRODUCTS_INDEX, TEXT_EMBED_BATCH_SIZE,
+    ARAB_BEE_API_URL, ARAB_BEE_TOKEN, SYNC_PAGE_SIZE, DATABASE_PATH,
+)
+from text_utils import build_keywords
+import text_search
+
+
+def _to_int(v, default=0):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_float(v, default=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_ts(v) -> int:
+    """时间 → unix 秒（Meilisearch 排序字段要求数值）。兼容 datetime / iso 字符串 / 毫秒时间戳"""
+    if v is None:
+        return 0
+    if hasattr(v, "timestamp"):
+        return int(v.timestamp())
+    s = str(v).strip()
+    if not s:
+        return 0
+    try:
+        f = float(s)
+        return int(f / 1000) if f > 1e12 else int(f)
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            return int(datetime.strptime(s[:19], fmt).timestamp())
+        except ValueError:
+            continue
+    return 0
+
+
+def fetch_products_db(ids=None) -> list[dict]:
+    """数据源：商城 MySQL（按 config.MALL_PRODUCT_SQL）"""
+    try:
+        import pymysql
+    except ImportError:
+        print("[ERROR] 缺少依赖 pymysql，请先执行: pip install pymysql")
+        sys.exit(1)
+
+    if not MALL_DB_USER or not MALL_DB_NAME:
+        print("[ERROR] 请设置环境变量 MALL_DB_USER / MALL_DB_PASSWORD / MALL_DB_NAME"
+              "（以及 MALL_DB_HOST / MALL_DB_PORT）")
+        sys.exit(1)
+
+    try:
+        conn = pymysql.connect(
+            host=MALL_DB_HOST, port=MALL_DB_PORT, user=MALL_DB_USER,
+            password=MALL_DB_PASSWORD, database=MALL_DB_NAME, charset="utf8mb4",
+            cursorclass=pymysql.cursors.DictCursor,
+            connect_timeout=10, read_timeout=120,
+        )
+    except Exception as e:
+        print(f"[ERROR] 连接商城 MySQL 失败: {e}")
+        sys.exit(1)
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute(MALL_PRODUCT_SQL)
+            rows = cur.fetchall()
+    except Exception as e:
+        print(f"[ERROR] 执行商品查询失败: {e}")
+        print("  请检查 config.py 的 MALL_PRODUCT_SQL（或环境变量）与你们的表名/列名")
+        sys.exit(1)
+    finally:
+        conn.close()
+
+    if ids is not None:
+        idset = {int(i) for i in ids}
+        rows = [r for r in rows if _to_int(r.get("id"), -1) in idset]
+    return [dict(r) for r in rows]
+
+
+def _api_category(item: dict) -> str:
+    """与 sync_products.py 相同的类目取值逻辑：tags[0].nameEn → category.nameEn → 其他"""
+    tags = item.get("tags") or []
+    if tags:
+        name = (tags[0].get("nameEn") or "").strip()
+        if name:
+            return name
+    cat = item.get("category") or {}
+    return (cat.get("nameEn") or "其他").strip() or "其他"
+
+
+def _api_category_id(item: dict) -> int:
+    tags = item.get("tags") or []
+    if tags:
+        cid = _to_int(tags[0].get("id"), 0)
+        if cid > 0:
+            return cid
+    cat = item.get("category") or {}
+    return _to_int(cat.get("id"), 0)
+
+
+def fetch_products_from_api(ids=None) -> list[dict]:
+    """数据源：Arab-Bee 产品列表接口（与 sync_products.py 同源：state=approved，分页拉到底）
+
+    可用字段: id / nameEn(标题) / name(中文名) / img / tags/category(类目)
+    价格/库存/销量等字段接口若不返回则为 0（按需在 row 里补 item.get(...)）
+    """
+    if not ARAB_BEE_TOKEN:
+        print("[ERROR] 未设置 ARAB_BEE_TOKEN 环境变量")
+        sys.exit(1)
+
+    auth = ARAB_BEE_TOKEN if ARAB_BEE_TOKEN.lower().startswith("bearer ") else f"Bearer {ARAB_BEE_TOKEN}"
+    rows: list[dict] = []
+    page = 1
+    while True:
+        try:
+            resp = requests.get(
+                ARAB_BEE_API_URL,
+                params={"page": page, "size": SYNC_PAGE_SIZE, "state": "approved"},
+                headers={"Authorization": auth}, timeout=30,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as e:
+            print(f"[ERROR] 第 {page} 页请求失败: {e}")
+            sys.exit(1)
+        items = data.get("items", [])
+        if not items:
+            break
+        for item in items:
+            rows.append({
+                "id": item.get("id"),
+                "title": (item.get("nameEn") or "").strip(),
+                "title_cn": (item.get("name") or "").strip(),
+                "keywords": "",
+                "category_id": _api_category_id(item),
+                "category_name": _api_category(item),
+                "price": item.get("price") or 0,
+                "stock": item.get("stock") or 0,
+                "sales": item.get("sales") or 0,
+                "image": (item.get("img") or "").split("?")[0],
+                "created_at": (item.get("createTime") or item.get("createdAt")
+                               or item.get("created_at") or 0),
+            })
+        page += 1
+        time.sleep(0.5)     # 页间延迟，与 sync_products.py 一致，避免打爆接口
+
+    print(f"[Sync] Arab-Bee API 拉取 {len(rows)} 条（{page - 1} 页）")
+    if ids is not None:
+        idset = {int(i) for i in ids}
+        rows = [r for r in rows if _to_int(r.get("id"), -1) in idset]
+    return rows
+
+
+def fetch_products_from_image_db(ids=None) -> list[dict]:
+    """数据源：图搜项目自己的 data/images.db（已由 sync_products.py 同步好的 approved 商品）"""
+    import sqlite3
+
+    if not os.path.exists(DATABASE_PATH):
+        print(f"[ERROR] 找不到 {DATABASE_PATH}，请先跑 sync_products.py 同步图库")
+        sys.exit(1)
+
+    conn = sqlite3.connect(DATABASE_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute("""
+            SELECT product_id AS id,
+                   product_name AS title,
+                   product_name_cn AS title_cn,
+                   TRIM(COALESCE(keywords_cn, '') || ' ' || COALESCE(keywords_en, '')) AS keywords,
+                   category AS category_name,
+                   image_url AS image,
+                   create_time AS created_at
+            FROM images
+            WHERE product_id IS NOT NULL AND product_id != ''
+            ORDER BY id
+        """).fetchall()
+    finally:
+        conn.close()
+
+    out, seen = [], set()
+    for r in rows:
+        d = dict(r)
+        pid = _to_int(d.get("id"), -1)
+        if pid < 0 or pid in seen:
+            continue
+        seen.add(pid)
+        d["category_id"] = 0        # images.db 只有类目名，没有类目 id
+        out.append(d)
+
+    print(f"[Sync] images.db 读取 {len(out)} 条")
+    if ids is not None:
+        idset = {int(i) for i in ids}
+        out = [r for r in out if _to_int(r.get("id"), -1) in idset]
+    return out
+
+
+def fetch_products(ids=None, source: str = "db") -> list[dict]:
+    """按数据源取商品: db=商城MySQL, api=Arab-Bee产品接口, image-db=图搜 data/images.db"""
+    if source == "api":
+        return fetch_products_from_api(ids)
+    if source == "image-db":
+        return fetch_products_from_image_db(ids)
+    return fetch_products_db(ids)
+
+
+def build_doc(row: dict) -> tuple[dict, str]:
+    """一行商品 → (搜索文档, 计算向量用的 passage 文本)"""
+    title = str(row.get("title") or "").strip()
+    title_cn = str(row.get("title_cn") or "").strip()
+    category_name = str(row.get("category_name") or "").strip()
+
+    # 复用图搜的关键词提取（中英文 n-gram），作为 keywords 字段补充召回
+    kw_cn, kw_en = build_keywords(title_cn, title)
+    extra_kw = str(row.get("keywords") or "").strip()
+    keywords = " ".join(x for x in (extra_kw, kw_cn, kw_en) if x).strip()
+
+    doc = {
+        "id": _to_int(row.get("id"), -1),
+        "title": title,
+        "title_cn": title_cn,
+        "keywords": keywords,
+        "category_id": _to_int(row.get("category_id"), 0),
+        "category_name": category_name,
+        "price": _to_float(row.get("price"), 0.0),
+        "stock": _to_int(row.get("stock"), 0),
+        "sales": _to_int(row.get("sales"), 0),
+        "image": str(row.get("image") or ""),
+        "created_at": _to_ts(row.get("created_at")),
+    }
+    passage = " ".join(x for x in (title, title_cn, category_name) if x).strip()
+    return doc, passage or title
+
+
+def build_docs(rows: list[dict]) -> tuple[list[dict], list[str]]:
+    docs, passages = [], []
+    for r in rows:
+        doc, passage = build_doc(r)
+        if doc["id"] < 0:
+            continue
+        docs.append(doc)
+        passages.append(passage)
+    return docs, passages
+
+
+def embed_into_docs(docs: list[dict], passages: list[str]) -> None:
+    """批量算文档向量，写进 doc['_vectors']"""
+    from text_embedder import get_text_embedder
+    embedder = get_text_embedder()
+    total = len(passages)
+    t0 = time.time()
+    for i in range(0, total, TEXT_EMBED_BATCH_SIZE):
+        chunk = passages[i:i + TEXT_EMBED_BATCH_SIZE]
+        vecs = embedder.embed_documents(chunk)
+        for j, vec in enumerate(vecs):
+            docs[i + j]["_vectors"] = {
+                text_search.EMBEDDER_NAME: [float(x) for x in vec]
+            }
+        done = min(i + TEXT_EMBED_BATCH_SIZE, total)
+        if done % (TEXT_EMBED_BATCH_SIZE * 10) == 0 or done == total:
+            print(f"  embedding {done}/{total}  耗时 {time.time() - t0:.1f}s")
+
+
+def push_docs(index: str, docs: list[dict], batch_size: int = 200) -> None:
+    total = len(docs)
+    for i in range(0, total, batch_size):
+        chunk = docs[i:i + batch_size]
+        task = text_search.add_documents(chunk, index=index)
+        if task.get("taskUid") is not None:
+            text_search.wait_for_task(task["taskUid"], timeout=300)
+        print(f"  写入 {min(i + batch_size, total)}/{total}")
+
+
+def sync_full(source: str = "db") -> None:
+    """全量重建：先建临时索引灌数据，完成后原子 swap，避免线上空窗"""
+    rows = fetch_products(source=source)
+    print(f"[Sync] 数据源 {source}，共 {len(rows)} 条商品")
+    if not rows:
+        print("[Sync] 没有商品，退出")
+        return
+
+    docs, passages = build_docs(rows)
+    print(f"[Sync] 构建 {len(docs)} 条文档，开始计算向量...")
+    embed_into_docs(docs, passages)
+
+    main_idx = MEILI_PRODUCTS_INDEX
+    tmp_idx = f"{main_idx}_rebuild_tmp"
+
+    if text_search.index_exists(tmp_idx):
+        text_search.delete_index(tmp_idx)
+
+    if not text_search.index_exists(main_idx):
+        # 首次：直接建主索引
+        text_search.ensure_index(main_idx)
+        push_docs(main_idx, docs)
+        print(f"[Sync] 首次构建完成: {main_idx} = {len(docs)} 条")
+        return
+
+    # 已存在：临时索引（带同样设置）→ 灌数据 → 原子切换 → 删旧
+    text_search.ensure_index(tmp_idx)
+    push_docs(tmp_idx, docs)
+    text_search.swap_indexes([main_idx, tmp_idx])
+    text_search.delete_index(tmp_idx)     # 切换后 tmp 里是旧数据
+    print(f"[Sync] 全量重建完成并已切换: {main_idx} = {len(docs)} 条")
+
+
+def sync_ids(ids: list[int], source: str = "db") -> None:
+    """增量更新：按商品 id 重新生成文档并覆盖写入"""
+    rows = fetch_products(ids, source=source)
+    print(f"[Sync] 增量更新 {len(ids)} 个 id，数据源 {source} 命中 {len(rows)} 条")
+    if not rows:
+        return
+    docs, passages = build_docs(rows)
+    embed_into_docs(docs, passages)
+    text_search.ensure_index(MEILI_PRODUCTS_INDEX)
+    push_docs(MEILI_PRODUCTS_INDEX, docs)
+    print(f"[Sync] 增量更新完成: {len(docs)} 条")
+
+
+def delete_ids(ids: list[int]) -> None:
+    text_search.delete_documents(ids, index=MEILI_PRODUCTS_INDEX)
+    print(f"[Sync] 已删除 {len(ids)} 个文档: {ids}")
+
+
+def _parse_ids(s: str) -> list[int]:
+    out = []
+    for x in s.split(","):
+        x = x.strip()
+        if x:
+            out.append(int(x))
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="商品 → Meilisearch 同步（文本搜索第二档）")
+    ap.add_argument("--source", choices=["db", "api", "image-db"],
+                    default=os.environ.get("TEXT_SYNC_SOURCE", "db"),
+                    help="数据源: db=商城MySQL(默认), api=Arab-Bee产品接口, image-db=图搜data/images.db")
+    ap.add_argument("--ids", help="增量更新指定商品 id，逗号分隔")
+    ap.add_argument("--delete", help="删除指定商品 id，逗号分隔")
+    args = ap.parse_args()
+
+    if args.delete:
+        delete_ids(_parse_ids(args.delete))
+        return
+    if args.ids:
+        sync_ids(_parse_ids(args.ids), source=args.source)
+        return
+    sync_full(source=args.source)
+
+
+if __name__ == "__main__":
+    main()

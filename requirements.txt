@@ -17,6 +17,10 @@ numpy>=1.24
 # ONNX 推理（运行时使用 ONNX 模型，不需要 PyTorch）
 onnxruntime>=1.16
 
+# ========== 文本搜索（第二档：关键词 + 向量混合检索） ==========
+tokenizers>=0.15      # embedding 模型分词（text_embedder.py）
+pymysql>=1.1          # 商城 MySQL 商品同步（text_sync.py）
+
 # ========== 以下仅用于下载/导出模型（可选） ==========
 # torch>=2.0
 # torchvision>=0.15

@@ -32,3 +32,6 @@ models/
 # 系统文件
 .DS_Store
 Thumbs.db
+
+# 本地 Meilisearch 联调临时目录
+.meili-test/
