@@ -35,3 +35,6 @@ Thumbs.db
 
 # 本地 Meilisearch 联调临时目录
 .meili-test/
+
+# Git Bash 崩溃转储
+*.stackdump
