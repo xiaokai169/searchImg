@@ -1,6 +1,6 @@
 """
 文本搜索 — Meilisearch 关键词 + 向量混合检索（第二档）
-- 索引设置：字段权重 / 同义词 / 可过滤可排序字段 / userProvided embedder
+- 索引设置：字段权重 / 可过滤可排序字段 / userProvided embedder
 - 被 app.py 的 /api/text_search 调用；索引数据由 text_sync.py 写入
 """
 import time
@@ -10,7 +10,7 @@ import requests
 
 from config import (
     MEILI_URL, MEILI_MASTER_KEY, MEILI_PRODUCTS_INDEX, TEXT_EMBED_DIM,
-    TEXT_SEARCH_SEMANTIC_RATIO, TEXT_SEARCH_SEMANTIC_MIN_COS, TEXT_SEARCH_SYNONYMS,
+    TEXT_SEARCH_SEMANTIC_RATIO, TEXT_SEARCH_SEMANTIC_MIN_COS,
     TEXT_SEARCH_CATEGORY_CONSENSUS, TEXT_SEARCH_CATEGORY_CONSENSUS_TOP_N,
     TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE,
 )
@@ -75,26 +75,6 @@ def wait_for_task(task_uid: int, timeout: float = 120.0, interval: float = 0.2):
     raise MeiliError(f"Meilisearch 任务超时: taskUid={task_uid}")
 
 
-def _expand_synonyms(raw: dict) -> dict:
-    """同义词对称展开：a -> [b] 自动补上 b -> [a]（Meilisearch 的同义词是单向的）"""
-    out: dict[str, list[str]] = {}
-    for key, vals in (raw or {}).items():
-        key = str(key).strip()
-        if not key:
-            continue
-        for v in vals or []:
-            v = str(v).strip()
-            if not v:
-                continue
-            out.setdefault(key, [])
-            if v not in out[key]:
-                out[key].append(v)
-            out.setdefault(v, [])
-            if key not in out[v]:
-                out[v].append(key)
-    return out
-
-
 def index_exists(index: str | None = None) -> bool:
     idx = index or MEILI_PRODUCTS_INDEX
     try:
@@ -109,9 +89,11 @@ def index_exists(index: str | None = None) -> bool:
 def ensure_index(index: str | None = None, wait: bool = True):
     """
     建索引并写入检索设置（幂等，可重复调用）。
-    - searchableAttributes 顺序 = 权重：标题 > 中文标题 > 关键词 > 类目
+    - searchableAttributes 顺序 = 权重：标题 > 中文标题 > 关键词
+      （category_name 只作过滤/展示，不参与全文检索 —— 类目名只有英文，
+        让它参与检索会导致中英文搜同一类目时命中数严重不对称）
     - filterable / sortable：供筛选和排序
-    - synonyms：config.TEXT_SEARCH_SYNONYMS（自动对称展开）
+    - synonyms：置空（跨语言匹配交给语义向量，不维护手工同义词表）
     - embedders：userProvided，维度 = TEXT_EMBED_DIM（向量由 text_sync.py 写入）
     """
     idx = index or MEILI_PRODUCTS_INDEX
@@ -132,13 +114,13 @@ def ensure_index(index: str | None = None, wait: bool = True):
         pass
 
     settings = {
-        "searchableAttributes": ["title", "title_cn", "keywords", "category_name"],
+        "searchableAttributes": ["title", "title_cn", "keywords"],
         "filterableAttributes": ["id", "category_id", "category_name", "price", "stock", "sales"],
         "sortableAttributes": ["price", "sales", "created_at"],
         # sort 放最前：无 sort 参数时该规则不生效（正常走相关性）；
         # 传了 sort（用户点"价格/销量排序"）时严格按该字段排序，不被相关性打散
         "rankingRules": ["sort", "words", "typo", "proximity", "attribute", "exactness"],
-        "synonyms": _expand_synonyms(TEXT_SEARCH_SYNONYMS),
+        "synonyms": {},   # 清掉旧版写入的同义词表
         "embedders": {
             EMBEDDER_NAME: {"source": "userProvided", "dimensions": TEXT_EMBED_DIM}
         },
@@ -333,6 +315,23 @@ def search(query: str, limit: int = 20, page: int = 1,
                 sim = sum(a * b for a, b in zip(qvec_list, vec[0]))
                 if sim >= TEXT_SEARCH_SEMANTIC_MIN_COS:
                     kept.append(h)
+
+        # 关键词命中少而语义近邻多时，混合排序会把关键词命中的商品挤出 top-N
+        # （如搜 "耳机"/"medicines"），过滤后页面会空。用关键词结果补齐当前页，
+        # 关键词命中的排在最前面。
+        if len(kept) < limit and kw_total > 0:
+            fill_payload = {k: v for k, v in payload.items()
+                            if k not in ("vector", "hybrid", "retrieveVectors")}
+            fill_payload["offset"] = (page - 1) * limit
+            fill_payload["limit"] = limit
+            try:
+                fill = _request("POST", f"/indexes/{idx}/search", fill_payload, timeout=30)
+            except MeiliError:
+                fill = {}
+            seen = {h.get("id") for h in kept}
+            extra = [h for h in fill.get("hits", []) if h.get("id") not in seen]
+            kept = extra[:limit - len(kept)] + kept
+
         hits = kept
         total = max(kw_total, len(hits))
 

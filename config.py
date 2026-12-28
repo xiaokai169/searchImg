@@ -302,15 +302,6 @@ TEXT_SEARCH_CATEGORY_CONSENSUS = False
 TEXT_SEARCH_CATEGORY_CONSENSUS_TOP_N = 10      # 用前多少条结果投票
 TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE = 0.5  # 主导类目最低占比（平票时两个类目都保留）
 
-# 同义词（写入 Meilisearch synonyms，自动做对称展开）。
-# 中文 query ↔ 英文标题是这个库的主要跨语言场景，按需补充
-TEXT_SEARCH_SYNONYMS = {
-    "无人机": ["drone", "drones", "uav", "quadcopter"],
-    "耳机": ["earphone", "earphones", "headphone", "headphones", "earbuds"],
-    "充电宝": ["power bank", "powerbank"],
-    "手机壳": ["phone case"],
-}
-
 # 商城 MySQL（text_sync.py 用；连接信息走环境变量，不写死在代码里）
 MALL_DB_HOST = os.environ.get("MALL_DB_HOST", "127.0.0.1")
 MALL_DB_PORT = int(os.environ.get("MALL_DB_PORT", "3306"))
