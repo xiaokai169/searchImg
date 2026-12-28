@@ -612,6 +612,41 @@ def _parse_bool(value):
     return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+def _text_search_from_request():
+    """/api/text_search* 共用：解析请求参数并执行检索。
+    返回 (data, None) 或 (None, (payload_dict, http_status))"""
+    src = request.args if request.method == 'GET' else (
+        request.get_json(silent=True) or request.form
+    )
+    q = str(src.get('q') or '').strip()
+    if not q:
+        return None, ({"code": -1, "msg": "缺少搜索词 q"}, 400)
+    try:
+        limit = int(src.get('limit', 20) or 20)
+        page = int(src.get('page', 1) or 1)
+        raw_ratio = src.get('semantic_ratio')
+        semantic_ratio = float(raw_ratio) if raw_ratio not in (None, '') else None
+    except (TypeError, ValueError):
+        return None, ({"code": -1, "msg": "limit / page / semantic_ratio 参数非法"}, 400)
+
+    from text_search import search as text_search_fn
+    try:
+        data = text_search_fn(
+            q, limit=limit, page=page,
+            category_id=src.get('category_id'),
+            category_name=src.get('category_name'),
+            price_min=src.get('price_min'),
+            price_max=src.get('price_max'),
+            in_stock=src.get('in_stock'),
+            sort=src.get('sort') or None,
+            semantic_ratio=semantic_ratio,
+            use_category_consensus=_parse_bool(src.get('category_consensus')),
+        )
+    except ValueError as ve:
+        return None, ({"code": -1, "msg": str(ve)}, 400)
+    return data, None
+
+
 @app.route('/api/text_search', methods=['POST', 'GET'])
 @_guard
 def api_text_search():
@@ -623,36 +658,37 @@ def api_text_search():
           semantic_ratio(0=纯关键词, 1=纯向量, 默认 config.TEXT_SEARCH_SEMANTIC_RATIO)
     """
     try:
-        src = request.args if request.method == 'GET' else (
-            request.get_json(silent=True) or request.form
-        )
-        q = str(src.get('q') or '').strip()
-        if not q:
-            return jsonify({"code": -1, "msg": "缺少搜索词 q"}), 400
-        try:
-            limit = int(src.get('limit', 20) or 20)
-            page = int(src.get('page', 1) or 1)
-            raw_ratio = src.get('semantic_ratio')
-            semantic_ratio = float(raw_ratio) if raw_ratio not in (None, '') else None
-        except (TypeError, ValueError):
-            return jsonify({"code": -1, "msg": "limit / page / semantic_ratio 参数非法"}), 400
-
-        from text_search import search as text_search_fn
-        try:
-            data = text_search_fn(
-                q, limit=limit, page=page,
-                category_id=src.get('category_id'),
-                category_name=src.get('category_name'),
-                price_min=src.get('price_min'),
-                price_max=src.get('price_max'),
-                in_stock=src.get('in_stock'),
-                sort=src.get('sort') or None,
-                semantic_ratio=semantic_ratio,
-                use_category_consensus=_parse_bool(src.get('category_consensus')),
-            )
-        except ValueError as ve:
-            return jsonify({"code": -1, "msg": str(ve)}), 400
+        data, err = _text_search_from_request()
+        if err:
+            return jsonify(err[0]), err[1]
         return jsonify({"code": 0, "data": data})
+    except Exception as ex:
+        return jsonify({"code": -1, "msg": str(ex)}), 500
+
+
+@app.route('/api/text_search_ids', methods=['POST', 'GET'])
+@_guard
+def api_text_search_ids():
+    """文字搜商品（ID 版）：参数同 /api/text_search，只返回匹配商品的 id 列表
+
+    供前端先拿 id，再按 id 回查商品详情（与以图搜图返回 product_id 的用法一致）。
+    返回: {"code":0,"data":{"query","ids":[2471,...],"total","limit","page",
+                            "mode","semantic_ratio","processing_time_ms"}}
+    """
+    try:
+        data, err = _text_search_from_request()
+        if err:
+            return jsonify(err[0]), err[1]
+        return jsonify({"code": 0, "data": {
+            "query": data.get("query"),
+            "ids": [r.get("id") for r in data.get("results", [])],
+            "total": data.get("total"),
+            "limit": data.get("limit"),
+            "page": data.get("page"),
+            "mode": data.get("mode"),
+            "semantic_ratio": data.get("semantic_ratio"),
+            "processing_time_ms": data.get("processing_time_ms"),
+        }})
     except Exception as ex:
         return jsonify({"code": -1, "msg": str(ex)}), 500
 
