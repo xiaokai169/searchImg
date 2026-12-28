@@ -702,7 +702,7 @@ input[type=file]{display:none}
 </style>
 </head>
 <body>
-<div class="header"><h1>以图搜图 v2.0</h1><p>CLIP ViT-B/32 + ResNet50 | 双模型融合</p></div>
+<div class="header"><h1>以图搜图 v2.0</h1><p>CLIP ViT-B/32 + ResNet50 | 双模型融合 · <a href="/text" style="color:#8ecae6;text-decoration:none">文字搜索 →</a></p></div>
 <div class="container">
 <div class="stats" id="stats">
 <div class="stat-item"><div class="num" id="stat-total">-</div><div class="label">已索引</div></div>
@@ -963,6 +963,163 @@ def index():
         client_quality=CLIENT_JPEG_QUALITY,        # 前端压缩质量
         max_upload_mb=MAX_IMAGE_SIZE // 1024 // 1024,
     )
+
+
+# ==================== 文字搜索页面 ====================
+
+_TEXT_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>文字搜索 — 商品检索</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f0f2f5;color:#333}
+.header{background:linear-gradient(135deg,#1a1a2e,#16213e,#0f3460);color:#fff;padding:24px;text-align:center}
+.header h1{font-size:24px;margin-bottom:4px}
+.header p{font-size:13px;opacity:.7}
+.header a{color:#8ecae6;text-decoration:none}
+.container{max-width:960px;margin:0 auto;padding:20px}
+.sbox{display:flex;gap:8px;margin-bottom:12px}
+.sbox input{flex:1;padding:12px 16px;border:1px solid #d0d5dd;border-radius:8px;font-size:15px;outline:none}
+.sbox input:focus{border-color:#0f3460}
+.sbox button{padding:0 26px;background:#0f3460;color:#fff;border:none;border-radius:8px;font-size:15px;cursor:pointer}
+.sbox button:disabled{opacity:.4;cursor:not-allowed}
+.opts{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:8px;align-items:center;font-size:13px;color:#666}
+.opts select{padding:6px 10px;border:1px solid #d0d5dd;border-radius:8px;font-size:13px;background:#fff}
+.opts input[type=number]{width:90px;padding:6px 10px;border:1px solid #d0d5dd;border-radius:8px;font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px;margin-top:14px}
+.card{background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.08);transition:transform .15s}
+.card:hover{transform:translateY(-2px)}
+.card img{width:100%;aspect-ratio:1;object-fit:cover;display:block;background:#f5f5f5}
+.card .info{padding:10px}
+.card .title-cn{font-size:13px;color:#333;font-weight:500;line-height:1.35;margin-bottom:2px}
+.card .title-en{font-size:11px;color:#999;line-height:1.3}
+.card .price{font-size:15px;font-weight:700;color:#e94560;margin-top:4px}
+.card .cat{font-size:11px;color:#888;margin-top:3px}
+.card .meta{font-size:10px;color:#bbb;margin-top:2px}
+.empty{text-align:center;padding:40px;color:#999}
+.spinner{width:36px;height:36px;border:3px solid #e0e0e0;border-top-color:#e94560;border-radius:50%;animation:spin .8s linear infinite;margin:0 auto 10px}
+@keyframes spin{to{transform:rotate(360deg)}}
+.info-line{text-align:center;font-size:12px;color:#888;margin:8px 0}
+.pager{display:flex;justify-content:center;gap:10px;margin:16px 0;align-items:center}
+.pager button{padding:8px 18px;border:1px solid #d0d5dd;background:#fff;border-radius:8px;cursor:pointer;font-size:13px}
+.pager button:disabled{opacity:.35;cursor:not-allowed}
+</style>
+</head>
+<body>
+<div class="header"><h1>文字搜索商品</h1><p>关键词 + 语义混合检索 · <a href="/">← 以图搜图</a></p></div>
+<div class="container">
+<div class="sbox">
+<input id="q" type="search" placeholder="输入搜索词，如：无人机 / drone / 椅子" autofocus>
+<button id="sb">搜索</button>
+</div>
+<div class="opts">
+<select id="sort">
+<option value="">默认排序</option>
+<option value="sales_desc">销量优先</option>
+<option value="price_asc">价格从低到高</option>
+<option value="price_desc">价格从高到低</option>
+<option value="newest">最新上架</option>
+</select>
+<select id="ratio">
+<option value="0.5" selected>混合检索 (0.5)</option>
+<option value="0">纯关键词</option>
+<option value="1">纯语义</option>
+</select>
+<label>价格 <input id="pmin" type="number" placeholder="最低"> - <input id="pmax" type="number" placeholder="最高"></label>
+<label><input id="stock" type="checkbox"> 仅看有库存</label>
+</div>
+<div class="info-line" id="info"></div>
+<div id="res"></div>
+<div class="pager" id="pager"></div>
+</div>
+<script>
+var qEl=document.getElementById('q'),sb=document.getElementById('sb');
+var sortEl=document.getElementById('sort'),ratioEl=document.getElementById('ratio');
+var pminEl=document.getElementById('pmin'),pmaxEl=document.getElementById('pmax');
+var stockEl=document.getElementById('stock');
+var res=document.getElementById('res'),info=document.getElementById('info');
+var pager=document.getElementById('pager');
+var curPage=1,curTotal=0,curLimit=20;
+
+function esc(s){return String(s||'').replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+
+function money(v){var n=Number(v||0);return n>0 ? '¥'+n.toFixed(2) : ''}
+
+async function doSearch(page){
+  var q=qEl.value.trim();
+  if(!q)return;
+  curPage=page||1;
+  sb.disabled=true;sb.textContent='搜索中...';
+  res.innerHTML='<div class="empty"><div class="spinner"></div><div>搜索中...</div></div>';
+  var p=new URLSearchParams();
+  p.set('q',q);p.set('page',curPage);p.set('limit',20);
+  if(sortEl.value)p.set('sort',sortEl.value);
+  p.set('semantic_ratio',ratioEl.value);
+  if(pminEl.value)p.set('price_min',pminEl.value);
+  if(pmaxEl.value)p.set('price_max',pmaxEl.value);
+  if(stockEl.checked)p.set('in_stock',1);
+  try{
+    var r=await fetch('/api/text_search?'+p.toString());
+    var j=await r.json();
+    if(j.code!==0){res.innerHTML='<div class="empty">'+esc(j.msg||'搜索失败')+'</div>';return;}
+    var d=j.data||{};
+    curTotal=d.total||0;curLimit=d.limit||20;
+    info.textContent='共 '+curTotal+' 条结果 · 模式 '+d.mode+' · 语义权重 '+d.semantic_ratio+' · 耗时 '+(d.processing_time_ms||0)+'ms';
+    var list=d.results||[];
+    if(!list.length){res.innerHTML='<div class="empty">没有找到相关商品</div>';pager.innerHTML='';return;}
+    var h='<div class="grid">';
+    list.forEach(function(r){
+      var img=r.image||'';
+      h+='<div class="card">';
+      h+='<a href="'+esc(img)+'" target="_blank"><img src="'+esc(img)+'" loading="lazy" onerror="this.onerror=null;this.style.opacity=0"></a>';
+      h+='<div class="info">';
+      if(r.title_cn)h+='<div class="title-cn">'+esc(r.title_cn)+'</div>';
+      if(r.title)h+='<div class="title-en">'+esc(r.title)+'</div>';
+      var pr=money(r.price);
+      if(pr)h+='<div class="price">'+pr+'</div>';
+      if(r.category_name)h+='<div class="cat">'+esc(r.category_name)+'</div>';
+      h+='<div class="meta">ID: '+r.id+(r.sales?' · 销量 '+r.sales:'')+(r.stock?' · 库存 '+r.stock:'')+'</div>';
+      h+='</div></div>';
+    });
+    h+='</div>';
+    res.innerHTML=h;
+    renderPager();
+  }catch(e){
+    res.innerHTML='<div class="empty" style="color:#c00">网络错误: '+esc(e.message)+'</div>';
+  }finally{
+    sb.disabled=false;sb.textContent='搜索';
+  }
+}
+
+function renderPager(){
+  var pages=Math.max(1,Math.ceil(curTotal/curLimit));
+  if(pages<=1){pager.innerHTML='';return;}
+  pager.innerHTML='<button id="prev">上一页</button><span style="font-size:13px;color:#666">'
+    +curPage+' / '+pages+'</span><button id="next">下一页</button>';
+  var prev=document.getElementById('prev'),next=document.getElementById('next');
+  prev.disabled=curPage<=1;next.disabled=curPage>=pages;
+  prev.onclick=function(){doSearch(curPage-1)};
+  next.onclick=function(){doSearch(curPage+1)};
+}
+
+sb.addEventListener('click',function(){doSearch(1)});
+qEl.addEventListener('keydown',function(e){if(e.key==='Enter')doSearch(1)});
+
+// 支持 /text?q=xxx 直接带参数打开
+var initQ=new URLSearchParams(location.search).get('q');
+if(initQ){qEl.value=initQ;doSearch(1);}
+</script>
+</body>
+</html>"""
+
+
+@app.route('/text')
+def text_search_page():
+    """文字搜索页面（调用 /api/text_search）"""
+    return _TEXT_HTML
+
 
 
 if __name__ == '__main__':
