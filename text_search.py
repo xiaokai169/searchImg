@@ -18,7 +18,7 @@ from config import (
 # 返回给前端的字段（不返回 _vectors，避免几百个浮点占满响应）
 DOC_FIELDS = [
     "id", "title", "title_cn", "keywords", "category_id", "category_name",
-    "price", "stock", "sales", "image", "created_at",
+    "category_name_cn", "price", "stock", "sales", "image", "created_at",
 ]
 
 EMBEDDER_NAME = "default"
@@ -115,7 +115,7 @@ def ensure_index(index: str | None = None, wait: bool = True):
 
     settings = {
         "searchableAttributes": ["title", "title_cn", "keywords"],
-        "filterableAttributes": ["id", "category_id", "category_name", "price", "stock", "sales"],
+        "filterableAttributes": ["id", "category_id", "category_name", "category_name_cn", "price", "stock", "sales"],
         "sortableAttributes": ["price", "sales", "created_at"],
         # sort 放最前：无 sort 参数时该规则不生效（正常走相关性）；
         # 传了 sort（用户点"价格/销量排序"）时严格按该字段排序，不被相关性打散

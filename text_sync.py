@@ -127,6 +127,31 @@ def _api_category_id(item: dict) -> int:
     return _to_int(cat.get("id"), 0)
 
 
+# 类目中文名候选字段（接口没有中文类目名时取不到就留空）
+_CATEGORY_CN_KEYS = ("nameCn", "name_cn", "name")
+
+
+def _api_category_cn(item: dict) -> str:
+    """类目中文名：tags[0].nameCn/name_cn/name → category.nameCn/name_cn/name"""
+    objs = []
+    tags = item.get("tags") or []
+    if tags:
+        objs.append(tags[0])
+    cat = item.get("category") or {}
+    if cat:
+        objs.append(cat)
+    for obj in objs:
+        if not isinstance(obj, dict):
+            continue
+        for k in _CATEGORY_CN_KEYS:
+            v = str(obj.get(k) or "").strip()
+            if v:
+                # 若“中文名”值其实和英文名相同（接口只有一种语言），视为没有中文名
+                en = str(obj.get("nameEn") or "").strip()
+                return "" if v == en else v
+    return ""
+
+
 def fetch_products_from_api(ids=None) -> list[dict]:
     """数据源：Arab-Bee 产品列表接口（与 sync_products.py 同源：state=approved，分页拉到底）
 
@@ -163,6 +188,7 @@ def fetch_products_from_api(ids=None) -> list[dict]:
                 "keywords": "",
                 "category_id": _api_category_id(item),
                 "category_name": _api_category(item),
+                "category_name_cn": _api_category_cn(item),
                 "price": item.get("price") or 0,
                 "stock": item.get("stock") or 0,
                 "sales": item.get("sales") or 0,
@@ -237,6 +263,7 @@ def build_doc(row: dict) -> tuple[dict, str]:
     title = str(row.get("title") or "").strip()
     title_cn = str(row.get("title_cn") or "").strip()
     category_name = str(row.get("category_name") or "").strip()
+    category_name_cn = str(row.get("category_name_cn") or "").strip()
 
     # 复用图搜的关键词提取（中英文 n-gram），作为 keywords 字段补充召回
     kw_cn, kw_en = build_keywords(title_cn, title)
@@ -250,13 +277,14 @@ def build_doc(row: dict) -> tuple[dict, str]:
         "keywords": keywords,
         "category_id": _to_int(row.get("category_id"), 0),
         "category_name": category_name,
+        "category_name_cn": category_name_cn,
         "price": _to_float(row.get("price"), 0.0),
         "stock": _to_int(row.get("stock"), 0),
         "sales": _to_int(row.get("sales"), 0),
         "image": str(row.get("image") or ""),
         "created_at": _to_ts(row.get("created_at")),
     }
-    passage = " ".join(x for x in (title, title_cn, category_name) if x).strip()
+    passage = " ".join(x for x in (title, title_cn, category_name_cn, category_name) if x).strip()
     return doc, passage or title
 
 
