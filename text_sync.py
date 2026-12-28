@@ -152,11 +152,58 @@ def _api_category_cn(item: dict) -> str:
     return ""
 
 
+def _api_price(item: dict) -> float:
+    """价格：启用变体里的最低价 → lowestPrice → statistic.price（单位分）/100"""
+    prices = []
+    for v in item.get("variants") or []:
+        if v.get("enabled") is False:
+            continue
+        p = _to_float(v.get("price"), 0.0)
+        if p > 0:
+            prices.append(p)
+    if prices:
+        return min(prices)
+    lp = _to_float(item.get("lowestPrice"), 0.0)
+    if lp > 0:
+        return lp
+    st = item.get("statistic") or {}
+    sp = _to_float(st.get("price"), 0.0)
+    return round(sp / 100.0, 2) if sp > 0 else 0.0
+
+
+def _api_stock(item: dict) -> int:
+    """库存：启用变体的 stock 之和（变体 stock 为 null 视为无库存信息）"""
+    total = 0
+    found = False
+    for v in item.get("variants") or []:
+        if v.get("enabled") is False:
+            continue
+        s = v.get("stock")
+        if s is None:
+            continue
+        found = True
+        total += _to_int(s, 0)
+    if found:
+        return total
+    return _to_int(item.get("stock"), 0)
+
+
+def _api_sales(item: dict) -> int:
+    """销量：item.sales 为 0/空时退化用 statistic.year_sale_num（年销量）"""
+    s = item.get("sales")
+    val = _to_int(s, 0) if s is not None else 0
+    if val > 0:
+        return val
+    st = item.get("statistic") or {}
+    return _to_int(st.get("year_sale_num"), val)
+
+
 def fetch_products_from_api(ids=None) -> list[dict]:
     """数据源：Arab-Bee 产品列表接口（与 sync_products.py 同源：state=approved，分页拉到底）
 
-    可用字段: id / nameEn(标题) / name(中文名) / img / tags/category(类目)
-    价格/库存/销量等字段接口若不返回则为 0（按需在 row 里补 item.get(...)）
+    可用字段: id / nameEn(标题) / name(中文名) / img / category{id,name,nameEn}
+    价格: variants[].price（最低）或 statistic.price(分)；库存: variants[].stock 之和；
+    销量: item.sales 或 statistic.year_sale_num
     """
     if not ARAB_BEE_TOKEN:
         print("[ERROR] 未设置 ARAB_BEE_TOKEN 环境变量")
@@ -189,9 +236,9 @@ def fetch_products_from_api(ids=None) -> list[dict]:
                 "category_id": _api_category_id(item),
                 "category_name": _api_category(item),
                 "category_name_cn": _api_category_cn(item),
-                "price": item.get("price") or 0,
-                "stock": item.get("stock") or 0,
-                "sales": item.get("sales") or 0,
+                "price": _api_price(item),
+                "stock": _api_stock(item),
+                "sales": _api_sales(item),
                 "image": (item.get("img") or "").split("?")[0],
                 "created_at": (item.get("createTime") or item.get("createdAt")
                                or item.get("created_at") or 0),
