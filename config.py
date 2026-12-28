@@ -282,6 +282,13 @@ TEXT_EMBED_PASSAGE_PREFIX = "passage: "
 # 混合检索中向量语义的权重（0=纯关键词, 1=纯向量, 0.5=各半）
 TEXT_SEARCH_SEMANTIC_RATIO = 0.5
 
+# 混合检索的语义相似度门槛（余弦，0~1）
+# Meilisearch 的向量分支没有相似度阈值：关键词没命中的词会把全库"最近的邻居"
+# 都当结果返回（搜"航拍"出"心电图机"），且 estimatedTotalHits 变成全库条数
+# （前端分页变成几百页）。这里对"关键词未命中"的语义候选按余弦过滤：
+# 实测 multilingual-e5-small(量化)：相关商品约 0.87~0.90，无关商品约 0.80~0.85。
+TEXT_SEARCH_SEMANTIC_MIN_COS = float(os.environ.get("TEXT_SEARCH_SEMANTIC_MIN_COS", "0.86"))
+
 # 品类共识过滤（解决"标题带关键词但实为无关品类"的关键词堆砌）
 # 做法同图搜的共识重排：用首轮 top-N 结果按 category_id / category_name 投票，
 # 找出占比 >= MIN_SHARE 的主导类目，再带类目过滤重查。

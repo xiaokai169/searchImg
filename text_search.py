@@ -10,7 +10,7 @@ import requests
 
 from config import (
     MEILI_URL, MEILI_MASTER_KEY, MEILI_PRODUCTS_INDEX, TEXT_EMBED_DIM,
-    TEXT_SEARCH_SEMANTIC_RATIO, TEXT_SEARCH_SYNONYMS,
+    TEXT_SEARCH_SEMANTIC_RATIO, TEXT_SEARCH_SEMANTIC_MIN_COS, TEXT_SEARCH_SYNONYMS,
     TEXT_SEARCH_CATEGORY_CONSENSUS, TEXT_SEARCH_CATEGORY_CONSENSUS_TOP_N,
     TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE,
 )
@@ -270,6 +270,7 @@ def search(query: str, limit: int = 20, page: int = 1,
         qvec = get_text_embedder().embed_query(query)
         payload["vector"] = [float(x) for x in qvec]
         payload["hybrid"] = {"embedder": EMBEDDER_NAME, "semanticRatio": ratio}
+        payload["retrieveVectors"] = True     # 结果带回向量，用于下面的相似度过滤
         mode = "hybrid" if ratio < 1 else "vector"
 
     # 品类共识：调用方没指定类目时，按 top-N 投票找主导类目再加类目过滤
@@ -300,10 +301,45 @@ def search(query: str, limit: int = 20, page: int = 1,
 
     data = _request("POST", f"/indexes/{idx}/search", payload, timeout=30)
     hits = data.get("hits", [])
+    total = data.get("estimatedTotalHits", len(hits))
+
+    if ratio > 0:
+        # 混合检索的两个 Meilisearch 行为要修正：
+        # 1) 向量分支没有相似度阈值 —— 关键词没命中的"最近邻"也会混进结果
+        #    （搜"航拍"能出"心电图机"）；
+        # 2) estimatedTotalHits 把全库文档都算进来 —— total 变成全库条数，
+        #    前端分页显示几百页。
+        # 处理：再跑一次纯关键词查询，拿关键词命中数(当 total)和当前页的关键词命中 id；
+        #      关键词未命中的语义候选，余弦相似度 >= 阈值才保留。
+        qvec_list = payload["vector"]
+        kw_payload = {k: v for k, v in payload.items()
+                      if k not in ("vector", "hybrid", "retrieveVectors")}
+        kw_payload["limit"] = (page - 1) * limit + limit
+        kw_payload["attributesToRetrieve"] = ["id"]
+        try:
+            kw_probe = _request("POST", f"/indexes/{idx}/search", kw_payload, timeout=30)
+        except MeiliError:
+            kw_probe = {}
+        kw_total = kw_probe.get("estimatedTotalHits", 0) or 0
+        kw_ids = {h.get("id") for h in kw_probe.get("hits", [])}
+
+        kept = []
+        for h in hits:
+            vec = ((h.get("_vectors") or {}).get(EMBEDDER_NAME) or {}).get("embeddings")
+            h.pop("_vectors", None)
+            if h.get("id") in kw_ids:
+                kept.append(h)
+            elif vec:
+                sim = sum(a * b for a, b in zip(qvec_list, vec[0]))
+                if sim >= TEXT_SEARCH_SEMANTIC_MIN_COS:
+                    kept.append(h)
+        hits = kept
+        total = max(kw_total, len(hits))
+
     return {
         "query": query,
         "results": hits,
-        "total": data.get("estimatedTotalHits", len(hits)),
+        "total": total,
         "limit": limit,
         "page": page,
         "mode": mode,
