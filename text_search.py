@@ -134,8 +134,11 @@ def ensure_index(index: str | None = None, wait: bool = True):
         ],
         "sortableAttributes": ["price", "sales", "created_at"],
         # sort 放最前：无 sort 参数时该规则不生效（正常走相关性）；
-        # 传了 sort（用户点"价格/销量排序"）时严格按该字段排序，不被相关性打散
-        "rankingRules": ["sort", "words", "typo", "proximity", "attribute", "exactness"],
+        # 传了 sort（用户点"价格/销量排序"）时严格按该字段排序，不被相关性打散。
+        # exactness 提到 words 前面（「搜药出药柜」）：默认 words 在前 + 前缀匹配下，
+        # 单字/短词查询靠前缀连带的词（药→药品/药柜/药水…）与整词命中同等对待；
+        # 先按精确词命中排，前缀/错字命中的靠后（前缀匹配本身保留，不影响边输边搜）。
+        "rankingRules": ["sort", "exactness", "words", "typo", "proximity", "attribute"],
         "synonyms": {},   # 清掉旧版写入的同义词表
         "embedders": {
             EMBEDDER_NAME: {"source": "userProvided", "dimensions": TEXT_EMBED_DIM}
