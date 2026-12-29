@@ -4,6 +4,7 @@
 - 被 app.py 的 /api/text_search 调用；索引数据由 text_sync.py 写入
 """
 import math
+import re
 import time
 from collections import Counter
 
@@ -327,6 +328,26 @@ def _num(v, default=0.0) -> float:
         return default
 
 
+_ASCII_QUERY_RE = re.compile(r'^[a-z0-9][a-z0-9 .\-]*$')
+
+
+def _phrase_hit(q_low: str, title: str, title_cn: str) -> bool:
+    """查询是否连续出现在标题（title / title_cn）里，用于重排的 phrase 项。
+
+    英文/数字 query 要求词边界：Meilisearch 对最后一个词做前缀匹配，
+    「dress」会匹配「Dressing table」并排在真正的「breastfeeding dress」前面；
+    加词边界后 dress 只认独立单词 dress。
+    中文 query（无词边界概念）沿用子串判断。
+    """
+    if not q_low:
+        return False
+    t1, t2 = title.lower(), title_cn.lower()
+    if _ASCII_QUERY_RE.match(q_low):
+        pat = re.compile(r'(?<![a-z0-9])' + re.escape(q_low) + r'(?![a-z0-9])')
+        return bool(pat.search(t1) or pat.search(t2))
+    return q_low in t1 or q_low in t2
+
+
 def _rerank_hits(hits: list[dict], query: str) -> list[dict]:
     """默认排序下的规则重排（只在 Meilisearch 召回的候选池内重新排序）
 
@@ -346,7 +367,7 @@ def _rerank_hits(hits: list[dict], query: str) -> list[dict]:
         rel = _num(h.get("_rankingScore"), 0.0)
         title = str(h.get("title") or "")
         title_cn = str(h.get("title_cn") or "")
-        phrase = 1.0 if q_low and (q_low in title.lower() or q_low in title_cn.lower()) else 0.0
+        phrase = 1.0 if _phrase_hit(q_low, title, title_cn) else 0.0
         cat_text = str(h.get("category_path_cn") or "") + " " + str(h.get("category_name_cn") or "")
         cat_hit = 1.0 if q and q in cat_text else 0.0
         sales = max(0, int(_num(h.get("sales"), 0)))

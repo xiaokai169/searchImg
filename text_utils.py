@@ -86,6 +86,37 @@ def strip_single_cjk_tokens(text: str) -> str:
     return ' '.join(t for t in str(text or '').split() if not _SINGLE_CJK_TOKEN.match(t))
 
 
+_VOWELS = set('aeiou')
+
+
+def _en_plural_variants(t: str) -> set[str]:
+    """英文单复数变体（仅纯字母 token、长度 >= 3）。
+
+    Meilisearch 没有词干化，只支持「query 是文档 token 的前缀」：
+    搜 chair 能命中 chairs，但搜 chairs 命中不了 chair（反向不行，实测 chairs 仅 8 条 vs chair 126 条，
+    batteries 4 条全错配）。建索引时把单/复数两种形式都写进 keywords。
+    """
+    if len(t) < 3 or not t.isalpha():
+        return set()
+    out = set()
+    if t.endswith('s'):
+        if t.endswith('ies') and len(t) > 4:
+            out.add(t[:-3] + 'y')          # batteries -> battery
+        if t.endswith(('ss', 'us', 'is')):
+            return set()                   # glass / bonus / basis 不做单数还原
+        if t.endswith('es') and t[:-2].endswith(('s', 'x', 'z', 'ch', 'sh')):
+            out.add(t[:-2])                # boxes -> box
+        out.add(t[:-1])                    # chairs -> chair
+    else:
+        if t.endswith('y') and len(t) > 2 and t[-2] not in _VOWELS:
+            out.add(t[:-1] + 'ies')        # battery -> batteries
+        elif t.endswith(('s', 'x', 'z', 'ch', 'sh')):
+            out.add(t + 'es')              # box -> boxes
+        else:
+            out.add(t + 's')               # chair -> chairs
+    return out
+
+
 def extract_keywords_en(text: str, min_len: int = 3) -> str:
     """
     从英文文本提取搜索关键字。
@@ -99,7 +130,7 @@ def extract_keywords_en(text: str, min_len: int = 3) -> str:
         return ''
 
     tokens = re.split(r'[\s\-/,.;:()\[\]{}|，、；：（）【】《》「」『』！？．·—“”‘’…]+', text.lower())
-    keywords = {
+    base = {
         t for t in tokens
         if (len(t) > min_len or (len(t) >= 2 and any(c.isdigit() for c in t) and any(c.isalpha() for c in t)))
         and t not in EN_STOP_WORDS
@@ -107,6 +138,10 @@ def extract_keywords_en(text: str, min_len: int = 3) -> str:
         and not t.isdigit()
         and not t.replace('.', '').isdigit()
     }
+    # 单/复数变体一起进 keywords，搜复数（chairs / batteries）也能命中单数 token
+    keywords = set(base)
+    for t in base:
+        keywords |= _en_plural_variants(t)
 
     return ' '.join(sorted(keywords))
 
