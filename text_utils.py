@@ -44,46 +44,36 @@ EN_BRANDS: set[str] = {
 }
 
 
+# 中文句段：连续汉字（标点/空白/英数字都是天然分隔，不跨它们拼词）
+_CN_RUN_RE = re.compile(r'[一-鿿]+')
+# 停用字字符类：句内再按停用字分段（去停用字的同时不把两侧的字拼到一起）
+_CN_STOP_RE = re.compile('[' + re.escape(''.join(CN_STOP_CHARS)) + ']')
+
+
 def extract_keywords_cn(text: str, min_len: int = 2, include_single: bool = True) -> str:
     """
     从中文文本提取搜索关键字。
-    使用字符级 bigram / trigram，过滤停用字和标点。
-    返回空格分隔的关键字串，可直接存入 DB。
-
-    include_single: 是否保留单个字。Meilisearch 会把「单字相邻」当短语匹配
+    按非汉字（标点/空白/英数字）分句 → 句内再按停用字分段 → 段内生成字符级 bigram / trigram。
+    - 不跨标点拼词：避免「降落伞、抛投装置」把标点删掉后拼出 伞抛/伞抛投 这类假词；
+    - 不跨停用字拼词：「手持的吹风机」不会拼出 持吹；
+    - include_single: 是否保留单个字。Meilisearch 会把「单字相邻」当短语匹配
       （如「机械手」的单字排成 `手 机`，搜「手机」就误命中），
       全文检索用的 keywords 应传 False（见 text_sync.build_doc）。
+    返回空格分隔的关键字串，可直接存入 DB。
     """
     if not text:
         return ''
-
-    # 只保留中文字符
-    cn_chars = re.findall(r'[一-鿿]', text)
-    if not cn_chars:
-        return ''
-
-    # 过滤停用字
-    chars = [c for c in cn_chars if c not in CN_STOP_CHARS]
-    if not chars:
-        return ''
-
     keywords: set[str] = set()
-
-    # bigram（2-gram）
-    for i in range(len(chars) - 1):
-        kw = chars[i] + chars[i + 1]
-        keywords.add(kw)
-
-    # trigram（3-gram）— 更精确的关键词
-    for i in range(len(chars) - 2):
-        kw = chars[i] + chars[i + 1] + chars[i + 2]
-        keywords.add(kw)
-
-    # 单个字（作为基础搜索单位）；全文检索场景建议关闭
-    if include_single:
-        for c in chars:
-            keywords.add(c)
-
+    for run in _CN_RUN_RE.findall(text):
+        for seg in _CN_STOP_RE.split(run):
+            if not seg:
+                continue
+            if include_single:
+                keywords.update(seg)
+            for i in range(len(seg) - 1):          # bigram（2-gram）
+                keywords.add(seg[i:i + 2])
+            for i in range(len(seg) - 2):          # trigram（3-gram）— 更精确的关键词
+                keywords.add(seg[i:i + 3])
     return ' '.join(sorted(keywords))
 
 

@@ -423,7 +423,10 @@ def build_doc(row: dict) -> tuple[dict, str]:
     # （「机械手」的单字排成 `手 机` → 搜「手机」命中）；外部 keywords 串里的单字同样剔掉
     # 注：不把 enterprise（企业/经销商名）放进关键词，避免「贸易」「代理」「有限公司」这类噪声
     kw_cn_toks = _gen_keywords_cn(title_cn, summary_cn_kw, attrs, category_name_cn)
-    kw_en_toks = _gen_keywords_en(title, summary_en_kw, category_name, title_cn, summary_cn_kw)
+    # 英文关键词只喂英文文本：extract_keywords_en 只按 ASCII 标点切分，中文整句（逗号/顿号
+    # 不切）会被当成一个超长 token 收进来（如「组电池仓，采用…降落伞、抛」），69% 的商品都中招；
+    # 中文标题/摘要里的型号/拉丁词由下面的 extract_latin_tokens 单独抽（REDMI / S1 / 4GB…）
+    kw_en_toks = _gen_keywords_en(title, summary_en_kw, category_name)
     # 英文标题缺失/翻译不全时，从中文文本里抽型号/拉丁词兜底（6C / S1 / REDMI / 4GB / 850W）
     kw_en_toks |= set(extract_latin_tokens(title_cn)) | set(extract_latin_tokens(summary_cn_kw))
     extra_kw = strip_single_cjk_tokens(row.get("keywords"))
