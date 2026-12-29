@@ -18,6 +18,7 @@ from config import (
     TEXT_SEARCH_CATEGORY_CONSENSUS, TEXT_SEARCH_CATEGORY_CONSENSUS_TOP_N,
     TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE,
     TEXT_SEARCH_CATEGORY_CONSENSUS_PATH_MIN_SHARE,
+    TEXT_SEARCH_CATEGORY_CONSENSUS_FALLBACK_SHARE,
     TEXT_SEARCH_TAXONOMY_MIN_HITS,
     TEXT_SEARCH_RERANK_ENABLED, TEXT_SEARCH_RERANK_MIN_POOL,
     TEXT_SEARCH_RERANK_WEIGHTS,
@@ -246,6 +247,15 @@ def _probe_dominant_categories(idx: str, payload: dict):
                  if c / counted >= TEXT_SEARCH_CATEGORY_CONSENSUS_PATH_MIN_SHARE]
     dom_tops = [t for t, c in top_counts.items()
                 if c / counted >= TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE]
+    # 兜底（相对多数）：细类路径和大类都没过线时，若最大类明显领先（占比 >= 0.35、
+    # 条数 >= 3、严格多于第二名）也采用 —— 避免「药」(医疗器械 4/10 vs 机械设备 3/10)
+    # 这种边界结果因排序微调就整个丢掉类目过滤。
+    if not dom_paths and not dom_tops and counted >= 3 and top_counts:
+        ranked = top_counts.most_common(2)
+        top1, c1 = ranked[0]
+        c2 = ranked[1][1] if len(ranked) > 1 else 0
+        if c1 >= 3 and c1 / counted >= TEXT_SEARCH_CATEGORY_CONSENSUS_FALLBACK_SHARE and c1 > c2:
+            dom_tops = [top1]
     return dom_paths, path_field, dom_tops, top_field
 
 

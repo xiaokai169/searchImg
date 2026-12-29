@@ -323,6 +323,11 @@ TEXT_SEARCH_CATEGORY_CONSENSUS = True
 TEXT_SEARCH_CATEGORY_CONSENSUS_TOP_N = 10            # 用前多少条结果投票
 TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE = 0.5       # 顶层大类主导占比
 TEXT_SEARCH_CATEGORY_CONSENSUS_PATH_MIN_SHARE = 0.6  # 细类目路径主导占比（更严，不够集中则退回大类）
+# 投票兜底（相对多数）：没有任何大类过 MIN_SHARE 线时，若最大大类占比 >= 此值、条数 >= 3
+# 且严格多于第二名，也采用它 —— 避免「药」这种边界情况因为排序微调就丢掉类目过滤
+# （exactness 前置前 title-probe top10 是 医疗器械 5/10 踩线过，之后 4/10 = 0.4 就不过了；
+#   加上兜底后 4/10 ≥ 0.35 且 4 > 机械设备 3 → 仍按 医疗器械与药品 过滤）。
+TEXT_SEARCH_CATEGORY_CONSENSUS_FALLBACK_SHARE = 0.35
 
 # 类目名匹配的最小命中数：查询词能直接对上标准类目名（如 手机→电子产品/手机）时，
 # 先在该类目下数一下有多少关键词命中，>= 这个数才采纳这个类型（防误匹配：
