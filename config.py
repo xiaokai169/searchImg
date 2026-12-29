@@ -338,7 +338,12 @@ TEXT_SEARCH_RERANK_WEIGHTS = {
     "relevance": 0.50,
     "phrase": 0.15,
     "category": 0.10,
-    "sales": 0.10,
+    # 销量权重 0：实测（5600 条商城数据）销量会盖过文字相关性 —— 同名同类的重复商品
+    # 相关度完全相等时排序被销量主导（8 条「电视机」按 sales 95/90/59/50/48/29/9/5 排，
+    # 「米家高速吹风机 Pro/H501」sales 57/56 被挤到 8/9 名，而相关度高的 5036/5037 本应在前）；
+    # 0.03 这种小权重也照样按销量排序（相关度差只有 0.001 量级）。需要按销量看时用显式
+    # sort=sales_desc。并列时由 text_search._rerank_hits 的 id 倒序规则定序（不依赖 Meili 入库序）。
+    "sales": 0.0,
     "available": 0.05,
     "not_accessory": 0.10,
 }

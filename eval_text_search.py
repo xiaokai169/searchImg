@@ -62,6 +62,8 @@ def main() -> None:
     ap.add_argument("--base", default="http://127.0.0.1:5000", help="服务地址")
     ap.add_argument("--limit", type=int, default=20, help="每次请求返回条数")
     ap.add_argument("--top-k", type=int, default=5, help="首屏命中看前多少名")
+    ap.add_argument("--verbose", action="store_true",
+                    help="每条 query 打印前 top_k 名的 sales/price/stock，便于排查排序")
     args = ap.parse_args()
 
     n_path = n_top = 0
@@ -111,9 +113,12 @@ def main() -> None:
               f"path_prec={'%.2f' % path_prec if path_prec is not None else '  - '} "
               f"top_hit={'%.2f' % top_hit if top_hit is not None else '  - '} "
               f"{('names=%s' % (names[:2],)) if names else ''} {('⚠' + '/'.join(flags)) if flags else ''}")
-        for i, h in enumerate(hits[:3], 1):
+        shown = hits[: args.top_k if args.verbose else 3]
+        for i, h in enumerate(shown, 1):
+            extra = (f" | sales={h.get('sales')} price={h.get('price')} stock={h.get('stock')}"
+                     if args.verbose else "")
             print(f"    {i}. {h.get('id'):>6} | {(h.get('category_path_cn') or '')[:22]:<22} | "
-                  f"{(h.get('title_cn') or h.get('title') or '')[:30]}")
+                  f"{(h.get('title_cn') or h.get('title') or '')[:30]}{extra}")
 
     print("\n===== 汇总 =====")
     if n_path:

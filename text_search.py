@@ -360,7 +360,14 @@ def _rerank_hits(hits: list[dict], query: str) -> list[dict]:
                 + w.get("available", 0.05) * avail
                 + w.get("not_accessory", 0.10) * not_acc)
 
-    indexed = sorted(enumerate(hits), key=lambda it: (-score(it[1]), it[0]))
+    # 同分并列时按 id 大者优先（一般即后上架/较新的商品），最后才回退 Meili 原序。
+    # 同名同类的重复商品（如 8 条「电视机」）所有信号完全相等，若非确定性地沿用
+    # Meilisearch 内部插入序，top5 会随 re-sync 的入库顺序漂移；用确定的并列规则保证可复现。
+    indexed = sorted(enumerate(hits), key=lambda it: (
+        -score(it[1]),
+        -_num(it[1].get("id"), 0),
+        it[0],
+    ))
     out = []
     for _, h in indexed:
         h.pop("_rankingScore", None)
