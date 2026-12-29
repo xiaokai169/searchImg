@@ -1060,8 +1060,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 <option value="newest">最新上架</option>
 </select>
 <select id="ratio">
-<option value="0.5" selected>关键词+语义补位 (0.5)</option>
-<option value="0">仅关键词</option>
+<option value="0" selected>仅关键词（默认）</option>
+<option value="0.5">关键词+语义补位 (0.5)</option>
 <option value="1">语义补位优先 (1)</option>
 </select>
 <label>价格 <input id="pmin" type="number" placeholder="最低"> - <input id="pmax" type="number" placeholder="最高"></label>
