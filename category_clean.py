@@ -198,6 +198,39 @@ def _catalog():
     return cats, by_id, by_en, by_cn
 
 
+def match_categories_by_name(query: str) -> list[dict]:
+    """按查询词匹配标准类目名，作为「先匹配类型」的第一信号。
+
+    三级匹配，命中靠前的一级就不往下一级找：
+      1. 精确：类目中文名/英文名 == 查询词（如 手机→电子产品/手机、沙发→家居家具/沙发）；
+      2. 前缀：类目名以查询词开头（如 电视机→电视机，家用音频…、冰箱→冰箱冰柜）；
+      3. 包含：类目名包含查询词（如 无人机→相机，无人机配件、空调→空调系统及配件）。
+    可能命中多个类目（如「空调」同时命中 空调系统及配件 / 空调系统），由调用方决定怎么用；
+    匹配不到返回 []（如 椅子/吹风机/洗衣机 —— 它们不在类目名里，交给结果投票兜底）。
+    """
+    cats, _, _, _ = _catalog()
+    q_cn = _norm_cn(query)
+    q_en = _norm_en(query).casefold()
+    if not q_cn and not q_en:
+        return []
+
+    exact = [c for c in cats
+             if (q_cn and c["name_cn"] == q_cn) or (q_en and c["name_en"].casefold() == q_en)]
+    if exact:
+        return exact
+
+    prefix = [c for c in cats
+              if (q_cn and c["name_cn"].startswith(q_cn))
+              or (q_en and c["name_en"].casefold().startswith(q_en))]
+    if prefix:
+        return prefix
+
+    contains = [c for c in cats
+                if (len(q_cn) >= 2 and q_cn in c["name_cn"])
+                or (len(q_en) >= 3 and q_en in c["name_en"].casefold())]
+    return contains
+
+
 def _compatible(entry: dict, name_cn, name_en) -> bool:
     """接口给的类目名是否与标准类目表里的该类目一致（防止旧类目体系的 id 撞上标准表 id）"""
     in_en = _norm_en(name_en).casefold()

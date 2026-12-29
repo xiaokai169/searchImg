@@ -15,7 +15,9 @@ from config import (
     TEXT_SEARCH_CATEGORY_CONSENSUS, TEXT_SEARCH_CATEGORY_CONSENSUS_TOP_N,
     TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE,
     TEXT_SEARCH_CATEGORY_CONSENSUS_PATH_MIN_SHARE,
+    TEXT_SEARCH_TAXONOMY_MIN_HITS,
 )
+from category_clean import match_categories_by_name
 
 # 返回给前端的字段（不返回 _vectors，避免几百个浮点占满响应）
 DOC_FIELDS = [
@@ -252,6 +254,27 @@ def _category_clause(ids, names) -> str:
     return clauses[0] if len(clauses) == 1 else "(" + " OR ".join(clauses) + ")"
 
 
+def _type_clause(entries) -> tuple[str, list[str]]:
+    """标准类目条目 → 类型过滤子句 + 名称列表
+
+    顶层类目（depth==1，如「美妆」）用 top_category_cn 过滤（覆盖其下所有子类）；
+    子类目（如「电子产品 / 手机」）用 category_path_cn 精确过滤。
+    """
+    paths = [c["path_cn"] for c in entries if int(c.get("depth") or 2) > 1]
+    tops = [c["name_cn"] for c in entries if int(c.get("depth") or 2) <= 1]
+    clauses, names = [], []
+    if paths:
+        clauses.append(_in_clause("category_path_cn", paths))
+        names.extend(paths)
+    if tops:
+        clauses.append(_in_clause("top_category_cn", tops))
+        names.extend(tops)
+    if not clauses:
+        return "", []
+    combined = clauses[0] if len(clauses) == 1 else "(" + " OR ".join(clauses) + ")"
+    return combined, names
+
+
 def _categories_of_hits(hits) -> tuple[list[int], list[str]]:
     """提取一批结果里出现的类目，作为语义补位的「类型锚」"""
     ids, names = set(), set()
@@ -301,7 +324,11 @@ def search(query: str, limit: int = 20, page: int = 1,
         from text_embedder import get_text_embedder
         qvec = [float(x) for x in get_text_embedder().embed_query(query)]
 
-    # 品类共识：首轮 top-N 类目投票 → 主导类目路径(细)或顶层大类(粗)并入过滤条件
+    # 类型匹配（先匹配类型，再在类型内匹配产品）：
+    #   第一步：查询词能对上标准类目名的（手机→电子产品/手机、电视机→电视机…），
+    #          直接按该类目过滤；要求该类目下确实有足够关键词命中，否则视为误匹配
+    #          （如「背包」匹配到只有 2 件的 背包及电脑包，实际背包多在 运动户外箱包）
+    #   第二步：类目名匹配不到（椅子/吹风机/洗衣机…）→ 用首轮 top-N 结果类目投票定类型
     consensus_applied = False
     consensus_ids: list[int] = []
     consensus_names: list[str] = []
@@ -309,23 +336,36 @@ def search(query: str, limit: int = 20, page: int = 1,
                       if use_category_consensus is None else use_category_consensus)
     if want_consensus and category_id in (None, "") and not category_name:
         try:
-            probe_payload = {"q": query}
-            if qvec is not None:
-                probe_payload["vector"] = qvec
-                probe_payload["hybrid"] = {"embedder": EMBEDDER_NAME, "semanticRatio": ratio}
-            dom_paths, path_field, dom_tops, top_field = _probe_dominant_categories(idx, probe_payload)
-            clause = ""
-            if dom_paths:
-                # 类目路径足够集中（如「手机」→ 电子产品 / 手机）：按细类目过滤
-                clause = _in_clause(path_field, dom_paths)
-                consensus_names = dom_paths
-            elif dom_tops:
-                # 路径分散（如「椅子」→ 家居家具 多个子类）：按顶层大类兜底过滤
-                clause = _in_clause(top_field, dom_tops)
-                consensus_names = dom_tops
+            clause, names = "", []
+            tax = match_categories_by_name(query)
+            if tax:
+                clause, names = _type_clause(tax)
+                if clause:
+                    cnt = _request("POST", f"/indexes/{idx}/search", {
+                        "q": query, "limit": 1, "matchingStrategy": "all",
+                        "filter": clause, "attributesToRetrieve": ["id"],
+                    }, timeout=30)
+                    got = cnt.get("estimatedTotalHits", 0) or 0
+                    if got < TEXT_SEARCH_TAXONOMY_MIN_HITS:
+                        clause, names = "", []
+            if not clause:
+                probe_payload = {"q": query}
+                if qvec is not None:
+                    probe_payload["vector"] = qvec
+                    probe_payload["hybrid"] = {"embedder": EMBEDDER_NAME, "semanticRatio": ratio}
+                dom_paths, path_field, dom_tops, top_field = _probe_dominant_categories(idx, probe_payload)
+                if dom_paths:
+                    # 类目路径足够集中：按细类目过滤
+                    clause = _in_clause(path_field, dom_paths)
+                    names = dom_paths
+                elif dom_tops:
+                    # 路径分散（如「椅子」→ 家居家具 多个子类）：按顶层大类兜底过滤
+                    clause = _in_clause(top_field, dom_tops)
+                    names = dom_tops
             if clause:
                 filt = f"{filt} AND {clause}" if filt else clause
                 consensus_applied = True
+                consensus_names = names
         except Exception:
             # 探测失败不阻断正常搜索
             consensus_applied = False

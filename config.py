@@ -315,6 +315,12 @@ TEXT_SEARCH_CATEGORY_CONSENSUS_TOP_N = 10            # 用前多少条结果投�
 TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE = 0.5       # 顶层大类主导占比
 TEXT_SEARCH_CATEGORY_CONSENSUS_PATH_MIN_SHARE = 0.6  # 细类目路径主导占比（更严，不够集中则退回大类）
 
+# 类目名匹配的最小命中数：查询词能直接对上标准类目名（如 手机→电子产品/手机）时，
+# 先在该类目下数一下有多少关键词命中，>= 这个数才采纳这个类型（防误匹配：
+# 如「背包」会匹配到只有 2 件的 背包及电脑包，实际背包多在 运动户外箱包），
+# 不够就回退到 top-N 结果投票。
+TEXT_SEARCH_TAXONOMY_MIN_HITS = 3
+
 # 商城 MySQL（text_sync.py 用；连接信息走环境变量，不写死在代码里）
 MALL_DB_HOST = os.environ.get("MALL_DB_HOST", "127.0.0.1")
 MALL_DB_PORT = int(os.environ.get("MALL_DB_PORT", "3306"))
