@@ -206,7 +206,13 @@ def _probe_dominant_categories(idx: str, payload: dict):
     probe_payload["attributesToRetrieve"] = [
         "id", "category_id", "category_name", "category_path_cn", "top_category_cn",
     ]
-    probe = _request("POST", f"/indexes/{idx}/search", probe_payload, timeout=30)
+    # 类型投票只在 title / title_cn 上搜：summary 派生的 keyword 常含"适用/适配"场景词
+    # （如电线 summary 写「适用于微波炉、洗衣机等」→ 搜洗衣机把 6 条电线投成主导类目），
+    # 用标题命中投票能避免类型被这类噪声带偏；标题没命中时再退回全字段探测。
+    title_probe = dict(probe_payload, attributesToSearchOn=["title", "title_cn"])
+    probe = _request("POST", f"/indexes/{idx}/search", title_probe, timeout=30)
+    if not probe.get("hits"):
+        probe = _request("POST", f"/indexes/{idx}/search", probe_payload, timeout=30)
 
     path_counts: Counter = Counter()
     top_counts: Counter = Counter()
@@ -276,6 +282,19 @@ def _type_clause(entries) -> tuple[str, list[str]]:
         return "", []
     combined = clauses[0] if len(clauses) == 1 else "(" + " OR ".join(clauses) + ")"
     return combined, names
+
+
+def _is_accessory_path(path: str) -> bool:
+    """类目路径是否属于配件类（手机配件/电脑配件/零配件…）"""
+    return any(t in str(path or "") for t in ("配件", "附件", "零配件", "零件", "周边"))
+
+
+def _query_wants_accessory(query: str) -> bool:
+    """查询本身是否在搜配件/耗材（如 手机壳、保护膜、电容笔、数据线）"""
+    q = str(query or "")
+    if any(t in q for t in _ACCESSORY_TERMS):
+        return True
+    return any(t in q for t in ("壳", "套", "膜", "笔", "线", "配件", "附件", "耗材"))
 
 
 def _categories_of_hits(hits) -> tuple[list[int], list[str]]:
@@ -404,6 +423,7 @@ def search(query: str, limit: int = 20, page: int = 1,
                 if clause:
                     cnt = _request("POST", f"/indexes/{idx}/search", {
                         "q": query, "limit": 1, "matchingStrategy": "all",
+                        "attributesToSearchOn": ["title", "title_cn"],
                         "filter": clause, "attributesToRetrieve": ["id"],
                     }, timeout=30)
                     got = cnt.get("estimatedTotalHits", 0) or 0
@@ -415,7 +435,15 @@ def search(query: str, limit: int = 20, page: int = 1,
                     probe_payload["vector"] = qvec
                     probe_payload["hybrid"] = {"embedder": EMBEDDER_NAME, "semanticRatio": ratio}
                 dom_paths, path_field, dom_tops, top_field = _probe_dominant_categories(idx, probe_payload)
-                if dom_paths:
+                if (dom_paths
+                        and not _query_wants_accessory(query)
+                        and all(_is_accessory_path(p) for p in dom_paths)
+                        and dom_tops):
+                    # 命中的主导路径全是配件类（如「Xiaomi Pad 7S Pro」命中的 3 条都在 手机配件），
+                    # 而查询本身不是在搜配件 → 退回顶层大类过滤（电子产品），别把主商品挡在外面
+                    clause = _in_clause(top_field, dom_tops)
+                    names = dom_tops
+                elif dom_paths:
                     # 类目路径足够集中：按细类目过滤
                     clause = _in_clause(path_field, dom_paths)
                     names = dom_paths

@@ -375,6 +375,25 @@ def _gen_keywords_cn(*texts: str) -> set[str]:
     return toks
 
 
+_SUM_APP_CN_RE = re.compile(r"(适用|适用于|适配|兼容|可用于|广泛用于|应用于|用于)")
+_SUM_APP_EN_RE = re.compile(
+    r"\b(suitable for|applicable|compatible with|used for|for use with|widely used)\b", re.I)
+
+
+def _summary_keyword_text(text: str, is_en: bool = False) -> str:
+    """summary / summaryEn 生成关键词前，去掉「适用/适配/兼容…」应用场景分句。
+
+    避免把场景词当商品关键词：如电线 summary 写「适用于微波炉、洗衣机等」→ 搜「洗衣机」
+    会把 6 条电线搜出来，甚至把类型投票带偏。
+    """
+    if not text:
+        return ""
+    sep = r"[.;\n]" if is_en else r"[。；;\n]"
+    rx = _SUM_APP_EN_RE if is_en else _SUM_APP_CN_RE
+    parts = [p.strip() for p in re.split(sep, str(text)) if p.strip()]
+    return " ".join(p for p in parts if not rx.search(p))
+
+
 def _gen_keywords_en(*texts: str) -> set[str]:
     """英文关键词：分词去停用词后合并去重（带数字的型号 token 保留）"""
     toks: set[str] = set()
@@ -395,15 +414,18 @@ def build_doc(row: dict) -> tuple[dict, str]:
     summary_cn = str(row.get("summary") or "").strip()
     summary_en = str(row.get("summary_en") or "").strip()
     attrs = str(row.get("attrs") or "").strip()
+    # summary 里的「适用/适配」应用场景分句不进关键词（避免场景词跨类型污染）
+    summary_cn_kw = _summary_keyword_text(summary_cn)
+    summary_en_kw = _summary_keyword_text(summary_en, is_en=True)
 
     # 中英双语关键词：标题 + 卖点/规格摘要 + 规格属性(颜色等) + 类目
     # 不保留单字：Meilisearch 会把相邻单字当短语匹配，导致跨词误命中
     # （「机械手」的单字排成 `手 机` → 搜「手机」命中）；外部 keywords 串里的单字同样剔掉
     # 注：不把 enterprise（企业/经销商名）放进关键词，避免「贸易」「代理」「有限公司」这类噪声
-    kw_cn_toks = _gen_keywords_cn(title_cn, summary_cn, attrs, category_name_cn)
-    kw_en_toks = _gen_keywords_en(title, summary_en, category_name, title_cn, summary_cn)
+    kw_cn_toks = _gen_keywords_cn(title_cn, summary_cn_kw, attrs, category_name_cn)
+    kw_en_toks = _gen_keywords_en(title, summary_en_kw, category_name, title_cn, summary_cn_kw)
     # 英文标题缺失/翻译不全时，从中文文本里抽型号/拉丁词兜底（6C / S1 / REDMI / 4GB / 850W）
-    kw_en_toks |= set(extract_latin_tokens(title_cn)) | set(extract_latin_tokens(summary_cn))
+    kw_en_toks |= set(extract_latin_tokens(title_cn)) | set(extract_latin_tokens(summary_cn_kw))
     extra_kw = strip_single_cjk_tokens(row.get("keywords"))
     keywords = " ".join(x for x in (
         extra_kw,
