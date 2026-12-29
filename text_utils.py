@@ -91,12 +91,14 @@ def extract_keywords_en(text: str, min_len: int = 3) -> str:
     从英文文本提取搜索关键字。
     分词 → 去停用词/品牌名 → 保留长度 > min_len 的 token；
     带数字的型号 token（6C / S1 / 7A / 4GB / 850W）即使短于 min_len 也保留。
+    分隔符包含全角标点（，、；：（）· 等）：英文 summary 里常夹全角标点
+    （如 accessories：handheld、battery、charger、㎡，80），不切会成带标点的 token。
     返回空格分隔的关键字串。
     """
     if not text:
         return ''
 
-    tokens = re.split(r'[\s\-/,.;:()\[\]{}|]+', text.lower())
+    tokens = re.split(r'[\s\-/,.;:()\[\]{}|，、；：（）【】《》「」『』！？．·—“”‘’…]+', text.lower())
     keywords = {
         t for t in tokens
         if (len(t) > min_len or (len(t) >= 2 and any(c.isdigit() for c in t) and any(c.isalpha() for c in t)))
