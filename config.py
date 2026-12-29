@@ -300,6 +300,15 @@ TEXT_SEARCH_SEMANTIC_RATIO = float(os.environ.get("TEXT_SEARCH_SEMANTIC_RATIO", 
 TEXT_SEARCH_SEMANTIC_MIN_COS = float(os.environ.get("TEXT_SEARCH_SEMANTIC_MIN_COS", "0.88"))
 TEXT_SEARCH_SEMANTIC_REL_MARGIN = float(os.environ.get("TEXT_SEARCH_SEMANTIC_REL_MARGIN", "0.02"))
 
+# 自动语义回退（页面/接口不用再让用户选"语义模式"）：
+# 默认仍只走关键词（TEXT_SEARCH_SEMANTIC_RATIO=0）；未显式传 semantic_ratio 时，
+# 若关键词 0 命中（total==0）→ 自动用语义补位重搜一次，避免用户拿到空结果。
+# 显式传 semantic_ratio=0/0.5/1 的调用方仍按传入值执行（不走自动回退）。
+# ⚠️ 语义补位质量有限：0 命中时可能给出相关但不同类的货（如 投影仪→桥架、硬盘→档案馆），
+#    所以只在"关键词 0 命中"这个兜底场景自动触发，不参与正常排序。
+TEXT_SEARCH_SEMANTIC_FALLBACK = True
+TEXT_SEARCH_SEMANTIC_FALLBACK_RATIO = 0.5
+
 # 品类共识过滤（解决"标题带关键词但实为无关品类"的关键词堆砌/跨类型）
 # 做法：用首轮 top-N 结果按类目投票找"查询意图类目"，再带类目过滤重查。
 # 商品类目已统一到商城 app_category 新分类树（category_path_cn 唯一路径 +

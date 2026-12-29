@@ -13,6 +13,7 @@ from config import (
     MEILI_URL, MEILI_MASTER_KEY, MEILI_PRODUCTS_INDEX, TEXT_EMBED_DIM,
     TEXT_SEARCH_SEMANTIC_RATIO, TEXT_SEARCH_SEMANTIC_MIN_COS,
     TEXT_SEARCH_SEMANTIC_REL_MARGIN,
+    TEXT_SEARCH_SEMANTIC_FALLBACK, TEXT_SEARCH_SEMANTIC_FALLBACK_RATIO,
     TEXT_SEARCH_CATEGORY_CONSENSUS, TEXT_SEARCH_CATEGORY_CONSENSUS_TOP_N,
     TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE,
     TEXT_SEARCH_CATEGORY_CONSENSUS_PATH_MIN_SHARE,
@@ -388,7 +389,9 @@ def search(query: str, limit: int = 20, page: int = 1,
     - 语义（向量）只在关键词命中不足一页时补位，且必须：
         1) 与关键词命中同类型（锚定关键词命中商品的类目）；
         2) 相似度高（绝对门槛 + 相对本轮最高分的门槛，见 config）；
-    - semantic_ratio: 0=关闭语义补充；>0 时允许语义补位（也作为混合融合权重）
+    - semantic_ratio: None=默认关键词模式，关键词 0 命中时自动用语义补位再搜一次
+      （config.TEXT_SEARCH_SEMANTIC_FALLBACK）；0=只要关键词（不回退）；
+      >0 时允许语义补位（也作为混合融合权重）
     - use_category_consensus: None=按 config 开关；True 时用首轮 top-N 结果的类目
       投票识别"查询意图类目"并过滤（强类型约束，类目树干净的数据才建议开）。
     """
@@ -578,6 +581,21 @@ def search(query: str, limit: int = 20, page: int = 1,
     else:
         mode = "keyword"
 
+    # 自动语义回退：未显式传 semantic_ratio（按默认关键词模式搜）且关键词 0 命中时，
+    # 自动带语义补位再搜一次，避免用户看到空结果。
+    # 显式传 semantic_ratio=0 的调用方不走回退（等于明确只要关键词）。
+    if (semantic_ratio is None and TEXT_SEARCH_SEMANTIC_FALLBACK
+            and ratio == 0 and total == 0):
+        fallback = search(
+            query, limit=limit, page=page,
+            category_id=category_id, category_name=category_name,
+            price_min=price_min, price_max=price_max, in_stock=in_stock,
+            sort=sort, semantic_ratio=TEXT_SEARCH_SEMANTIC_FALLBACK_RATIO,
+            use_category_consensus=use_category_consensus, index=index,
+        )
+        fallback["semantic_fallback"] = True
+        return fallback
+
     return {
         "query": query,
         "results": results,
@@ -586,6 +604,7 @@ def search(query: str, limit: int = 20, page: int = 1,
         "page": page,
         "mode": mode,
         "semantic_ratio": ratio,
+        "semantic_fallback": False,
         "category_consensus_applied": consensus_applied,
         "category_consensus_ids": consensus_ids,
         "category_consensus_names": consensus_names,

@@ -1059,11 +1059,6 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 <option value="price_desc">价格从高到低</option>
 <option value="newest">最新上架</option>
 </select>
-<select id="ratio">
-<option value="0" selected>仅关键词（默认）</option>
-<option value="0.5">关键词+语义补位 (0.5)</option>
-<option value="1">语义补位优先 (1)</option>
-</select>
 <label>价格 <input id="pmin" type="number" placeholder="最低"> - <input id="pmax" type="number" placeholder="最高"></label>
 <label><input id="stock" type="checkbox"> 仅看有库存</label>
 </div>
@@ -1073,7 +1068,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 </div>
 <script>
 var qEl=document.getElementById('q'),sb=document.getElementById('sb');
-var sortEl=document.getElementById('sort'),ratioEl=document.getElementById('ratio');
+var sortEl=document.getElementById('sort');
 var pminEl=document.getElementById('pmin'),pmaxEl=document.getElementById('pmax');
 var stockEl=document.getElementById('stock');
 var res=document.getElementById('res'),info=document.getElementById('info');
@@ -1093,7 +1088,6 @@ async function doSearch(page){
   var p=new URLSearchParams();
   p.set('q',q);p.set('page',curPage);p.set('limit',20);
   if(sortEl.value)p.set('sort',sortEl.value);
-  p.set('semantic_ratio',ratioEl.value);
   if(pminEl.value)p.set('price_min',pminEl.value);
   if(pmaxEl.value)p.set('price_max',pmaxEl.value);
   if(stockEl.checked)p.set('in_stock',1);
@@ -1103,7 +1097,7 @@ async function doSearch(page){
     if(j.code!==0){res.innerHTML='<div class="empty">'+esc(j.msg||'搜索失败')+'</div>';return;}
     var d=j.data||{};
     curTotal=d.total||0;curLimit=d.limit||20;
-    info.textContent='共 '+curTotal+' 条结果 · 模式 '+d.mode+' · 语义权重 '+d.semantic_ratio+' · 耗时 '+(d.processing_time_ms||0)+'ms';
+    info.textContent='共 '+curTotal+' 条结果 · 模式 '+d.mode+(d.semantic_fallback?'（关键词无结果，已自动语义回退）':'')+' · 耗时 '+(d.processing_time_ms||0)+'ms';
     var list=d.results||[];
     if(!list.length){res.innerHTML='<div class="empty">没有找到相关商品</div>';pager.innerHTML='';return;}
     var h='<div class="grid">';
