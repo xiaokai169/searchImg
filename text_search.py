@@ -3,6 +3,7 @@
 - 索引设置：字段权重 / 可过滤可排序字段 / userProvided embedder
 - 被 app.py 的 /api/text_search 调用；索引数据由 text_sync.py 写入
 """
+import math
 import time
 from collections import Counter
 
@@ -16,6 +17,8 @@ from config import (
     TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE,
     TEXT_SEARCH_CATEGORY_CONSENSUS_PATH_MIN_SHARE,
     TEXT_SEARCH_TAXONOMY_MIN_HITS,
+    TEXT_SEARCH_RERANK_ENABLED, TEXT_SEARCH_RERANK_MIN_POOL,
+    TEXT_SEARCH_RERANK_WEIGHTS,
 )
 from category_clean import match_categories_by_name
 
@@ -288,6 +291,64 @@ def _categories_of_hits(hits) -> tuple[list[int], list[str]]:
     return sorted(ids), sorted(names)
 
 
+# 配件/服务类词：默认排序里，查询本身不含这些词时，标题带这些词的降权
+# （解决「小米平板 7S Pro」搜出来前面全是键盘/保护壳/钢化膜/换新服务的问题）
+_ACCESSORY_TERMS = (
+    "保护壳", "保护套", "保护膜", "钢化膜", "贴膜", "皮套", "键盘", "触控笔", "手写笔",
+    "支架", "数据线", "充电线", "充电器", "挂绳", "挂链", "换新", "维修", "服务",
+    "配件", "零配件", "零件", "适用", "适用于", "适配", "用于", "专用",
+)
+
+
+def _num(v, default=0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _rerank_hits(hits: list[dict], query: str) -> list[dict]:
+    """默认排序下的规则重排（只在 Meilisearch 召回的候选池内重新排序）
+
+    得分 = relevance(Meili _rankingScore) + 标题短语命中 + 类目名命中
+         + 销量(log 归一) + 有价有货 + 非配件（权重见 config.TEXT_SEARCH_RERANK_WEIGHTS）
+    """
+    if not hits:
+        return hits
+    q = str(query or "").strip()
+    q_low = q.lower()
+    q_has_accessory = any(t in q for t in _ACCESSORY_TERMS)
+    max_sales = max((max(0, int(_num(h.get("sales"), 0))) for h in hits), default=0)
+    log_max = math.log1p(max_sales) if max_sales > 0 else 0.0
+    w = TEXT_SEARCH_RERANK_WEIGHTS
+
+    def score(h: dict) -> float:
+        rel = _num(h.get("_rankingScore"), 0.0)
+        title = str(h.get("title") or "")
+        title_cn = str(h.get("title_cn") or "")
+        phrase = 1.0 if q_low and (q_low in title.lower() or q_low in title_cn.lower()) else 0.0
+        cat_text = str(h.get("category_path_cn") or "") + " " + str(h.get("category_name_cn") or "")
+        cat_hit = 1.0 if q and q in cat_text else 0.0
+        sales = max(0, int(_num(h.get("sales"), 0)))
+        sales_n = (math.log1p(sales) / log_max) if log_max > 0 else 0.0
+        avail = 1.0 if (_num(h.get("price"), 0) > 0 and int(_num(h.get("stock"), 0)) > 0) else 0.0
+        is_acc = any(t in title or t in title_cn for t in _ACCESSORY_TERMS)
+        not_acc = 0.0 if (is_acc and not q_has_accessory) else 1.0
+        return (w.get("relevance", 0.50) * rel
+                + w.get("phrase", 0.15) * phrase
+                + w.get("category", 0.10) * cat_hit
+                + w.get("sales", 0.10) * sales_n
+                + w.get("available", 0.05) * avail
+                + w.get("not_accessory", 0.10) * not_acc)
+
+    indexed = sorted(enumerate(hits), key=lambda it: (-score(it[1]), it[0]))
+    out = []
+    for _, h in indexed:
+        h.pop("_rankingScore", None)
+        out.append(h)
+    return out
+
+
 def search(query: str, limit: int = 20, page: int = 1,
            category_id=None, category_name=None,
            price_min=None, price_max=None, in_stock=None,
@@ -376,13 +437,22 @@ def search(query: str, limit: int = 20, page: int = 1,
     # 会丢掉末尾词、用只命中一部分词的结果补位（「蓝牙耳机」丢「耳机」→ 出蓝牙锁、
     # 「洗衣机」丢「机」→ 出洗衣液、「washing machine」→ 洗手衣/洁面乳），
     # 全词命中不了时宁可返回空，也不混入别的类型。
+    #
+    # 默认排序（未显式传 sort）时：多拉一批候选（>= TEXT_SEARCH_RERANK_MIN_POOL），
+    # 拿 _rankingScore 后在 _rerank_hits 里按规则重排再切片当前页。
+    use_rerank = (TEXT_SEARCH_RERANK_ENABLED and not sort_expr
+                  and page * limit <= 1000)
+    pool_limit = (min(1000, max(TEXT_SEARCH_RERANK_MIN_POOL, page * limit))
+                  if use_rerank else limit)
     kw_payload = {
         "q": query,
-        "limit": limit,
-        "offset": (page - 1) * limit,
+        "limit": pool_limit,
+        "offset": 0 if use_rerank else (page - 1) * limit,
         "matchingStrategy": "all",
         "attributesToRetrieve": DOC_FIELDS,
     }
+    if use_rerank:
+        kw_payload["showRankingScore"] = True
     if filt:
         kw_payload["filter"] = filt
     if sort_expr:
@@ -390,6 +460,10 @@ def search(query: str, limit: int = 20, page: int = 1,
     kw_data = _request("POST", f"/indexes/{idx}/search", kw_payload, timeout=30)
     kw_hits = kw_data.get("hits", [])
     kw_total = kw_data.get("estimatedTotalHits", len(kw_hits)) or 0
+    if use_rerank:
+        kw_hits = _rerank_hits(kw_hits, query)
+        start = (page - 1) * limit
+        kw_hits = kw_hits[start:start + limit]
 
     results = kw_hits
     total = kw_total

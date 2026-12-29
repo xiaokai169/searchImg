@@ -321,6 +321,28 @@ TEXT_SEARCH_CATEGORY_CONSENSUS_PATH_MIN_SHARE = 0.6  # 细类目路径主导占�
 # 不够就回退到 top-N 结果投票。
 TEXT_SEARCH_TAXONOMY_MIN_HITS = 3
 
+# 关键词检索默认排序的规则重排（召回 top 池后在 Python 里按加权分重排）
+# 目标：把「想看的」排前面——主商品不被配件/服务挤下去、销量高/标题短语命中更准的靠前。
+# 权重项（合计 1.0）：
+#   relevance       Meilisearch _rankingScore（文本相关度）
+#   phrase          查询词连续出现在 title / title_cn（比散词命中更准）
+#   category        查询词出现在类目路径/类目名
+#   sales           销量 sales 取 log 归一
+#   available       有价有货（price>0 且 stock>0）
+#   not_accessory   标题含「保护壳/键盘式/触控笔/钢化膜/适用/换新服务」等配件/服务词的降权
+#                   （查询本身在搜配件时不降权）
+# 显式传 sort（sales_desc/price_asc…）时不重排，严格按 Meili sort 结果返回。
+TEXT_SEARCH_RERANK_ENABLED = True
+TEXT_SEARCH_RERANK_MIN_POOL = 200   # 默认排序下至少拉多少候选参与重排（上限 1000）
+TEXT_SEARCH_RERANK_WEIGHTS = {
+    "relevance": 0.50,
+    "phrase": 0.15,
+    "category": 0.10,
+    "sales": 0.10,
+    "available": 0.05,
+    "not_accessory": 0.10,
+}
+
 # 商城 MySQL（text_sync.py 用；连接信息走环境变量，不写死在代码里）
 MALL_DB_HOST = os.environ.get("MALL_DB_HOST", "127.0.0.1")
 MALL_DB_PORT = int(os.environ.get("MALL_DB_PORT", "3306"))
