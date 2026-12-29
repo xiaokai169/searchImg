@@ -39,13 +39,17 @@ def fetch_products(page: int) -> dict:
 
 
 def get_category(item: dict) -> str:
-    tags = item.get('tags', [])
+    """类目：category（商城 app_category 新分类）优先，tags（旧类目体系）兜底"""
+    cat = item.get('category') or {}
+    name = (cat.get('nameEn') or '').strip()
+    if name:
+        return name
+    tags = item.get('tags') or []
     if tags:
-        name = tags[0].get('nameEn', '').strip()
+        name = (tags[0].get('nameEn') or '').strip()
         if name:
             return name
-    cat = item.get('category', {})
-    return cat.get('nameEn', '其他').strip() or '其他'
+    return '其他'
 
 
 def _resolve_total(data: dict) -> int | None:

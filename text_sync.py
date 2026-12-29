@@ -108,24 +108,35 @@ def fetch_products_db(ids=None) -> list[dict]:
 
 
 def _api_category(item: dict) -> str:
-    """与 sync_products.py 相同的类目取值逻辑：tags[0].nameEn → category.nameEn → 其他"""
+    """类目英文名：category（商城 app_category 新分类）优先，tags 只做兜底
+
+    接口的 tags[0] 是旧类目体系（如 id=1 Electronics & Appliances / 电子家电），
+    与商城 app_category 表不是一套；category 字段才是 app_category（如 id=4 男装）。
+    """
+    cat = item.get("category") or {}
+    name = (cat.get("nameEn") or "").strip()
+    if name:
+        return name
     tags = item.get("tags") or []
     if tags:
         name = (tags[0].get("nameEn") or "").strip()
         if name:
             return name
-    cat = item.get("category") or {}
-    return (cat.get("nameEn") or "其他").strip() or "其他"
+    return "其他"
 
 
 def _api_category_id(item: dict) -> int:
+    """类目 id：category（app_category 新分类）优先，tags 兜底"""
+    cat = item.get("category") or {}
+    cid = _to_int(cat.get("id"), 0)
+    if cid > 0:
+        return cid
     tags = item.get("tags") or []
     if tags:
         cid = _to_int(tags[0].get("id"), 0)
         if cid > 0:
             return cid
-    cat = item.get("category") or {}
-    return _to_int(cat.get("id"), 0)
+    return 0
 
 
 # 类目中文名候选字段（接口没有中文类目名时取不到就留空）
@@ -133,14 +144,14 @@ _CATEGORY_CN_KEYS = ("nameCn", "name_cn", "name")
 
 
 def _api_category_cn(item: dict) -> str:
-    """类目中文名：tags[0].nameCn/name_cn/name → category.nameCn/name_cn/name"""
+    """类目中文名：category（新分类）.nameCn/name_cn/name → tags[0] 兜底"""
     objs = []
-    tags = item.get("tags") or []
-    if tags:
-        objs.append(tags[0])
     cat = item.get("category") or {}
     if cat:
         objs.append(cat)
+    tags = item.get("tags") or []
+    if tags:
+        objs.append(tags[0])
     for obj in objs:
         if not isinstance(obj, dict):
             continue
@@ -202,7 +213,8 @@ def _api_sales(item: dict) -> int:
 def fetch_products_from_api(ids=None) -> list[dict]:
     """数据源：Arab-Bee 产品列表接口（与 sync_products.py 同源：state=approved，分页拉到底）
 
-    可用字段: id / nameEn(标题) / name(中文名) / img / category{id,name,nameEn}
+    可用字段: id / nameEn(标题) / name(中文名) / img / category{id,name,nameEn} / tags
+    类目: category 是商城 app_category 新分类（优先），tags 是旧类目体系（兜底）
     价格: variants[].price（最低）或 statistic.price(分)；库存: variants[].stock 之和；
     销量: item.sales 或 statistic.year_sale_num
     """
