@@ -14,6 +14,7 @@
 """
 import argparse
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -25,8 +26,12 @@ from config import (
     MALL_PRODUCT_SQL, MEILI_PRODUCTS_INDEX, TEXT_EMBED_BATCH_SIZE,
     ARAB_BEE_API_URL, ARAB_BEE_TOKEN, SYNC_PAGE_SIZE, DATABASE_PATH,
 )
-from text_utils import build_keywords, strip_single_cjk_tokens
+from text_utils import (
+    strip_single_cjk_tokens,
+    extract_keywords_cn, extract_keywords_en, extract_latin_tokens,
+)
 from category_clean import clean_category
+from text_translate import fill_missing_english
 import text_search
 
 
@@ -241,10 +246,28 @@ def fetch_products_from_api(ids=None) -> list[dict]:
         if not items:
             break
         for item in items:
+            # 规格属性值（颜色/容量等）：options[].values[].name + variants[].name
+            attrs = []
+            for opt in item.get("options") or []:
+                for v in opt.get("values") or []:
+                    nm = str(v.get("name") or "").strip()
+                    if nm:
+                        attrs.append(nm)
+            for v in item.get("variants") or []:
+                nm = str(v.get("name") or "").strip()
+                if nm:
+                    attrs.append(nm)
+            ent = item.get("enterprise") or {}
             rows.append({
                 "id": item.get("id"),
                 "title": (item.get("nameEn") or "").strip(),
                 "title_cn": (item.get("name") or "").strip(),
+                # 摘要/卖点、规格属性、品牌 —— 生成关键词的原料
+                "summary": (item.get("summary") or "").strip(),
+                "summary_en": (item.get("summaryEn") or "").strip(),
+                "attrs": " ".join(dict.fromkeys(attrs)),
+                "brand": str(ent.get("name") or "").strip(),
+                "brand_en": str(ent.get("nameEn") or "").strip(),
                 "keywords": "",
                 "category_id": _api_category_id(item),
                 "category_name": _api_category(item),
@@ -327,7 +350,9 @@ def apply_category_clean(row: dict) -> dict:
 def fetch_products(ids=None, source: str = "db") -> list[dict]:
     """按数据源取商品: db=商城MySQL, api=Arab-Bee产品接口, image-db=图搜 data/images.db
 
-    拿到数据后先统一做类目清洗（apply_category_clean），再做后续建文档/算向量/写入。
+    数据处理流水线（先处理完再做建文档/算向量/写入）:
+      拉取 → ① 类目清洗（apply_category_clean）→ ② 英文名缺失用中文翻译补
+      （fill_missing_english）→ ③ build_doc 里生成中英关键词 → ④ 算向量/写索引
     """
     if source == "api":
         rows = fetch_products_from_api(ids)
@@ -335,7 +360,29 @@ def fetch_products(ids=None, source: str = "db") -> list[dict]:
         rows = fetch_products_from_image_db(ids)
     else:
         rows = fetch_products_db(ids)
-    return [apply_category_clean(r) for r in rows]
+    rows = [apply_category_clean(r) for r in rows]
+    rows = fill_missing_english(rows)   # 英文标题缺失 → 用中文翻译补上
+    return rows
+
+
+def _gen_keywords_cn(*texts: str) -> set[str]:
+    """中文关键词：对各段文本分别提取 bigram/trigram（不生成单字）后合并去重"""
+    toks: set[str] = set()
+    for t in texts:
+        t = str(t or "").strip()
+        if t:
+            toks.update(extract_keywords_cn(t, include_single=False).split())
+    return toks
+
+
+def _gen_keywords_en(*texts: str) -> set[str]:
+    """英文关键词：分词去停用词后合并去重（带数字的型号 token 保留）"""
+    toks: set[str] = set()
+    for t in texts:
+        t = str(t or "").strip()
+        if t:
+            toks.update(extract_keywords_en(t).split())
+    return toks
 
 
 def build_doc(row: dict) -> tuple[dict, str]:
@@ -345,12 +392,24 @@ def build_doc(row: dict) -> tuple[dict, str]:
     category_name = str(row.get("category_name") or "").strip()
     category_name_cn = str(row.get("category_name_cn") or "").strip()
 
-    # 复用图搜的关键词提取（中英文 n-gram），作为 keywords 字段补充召回
+    summary_cn = str(row.get("summary") or "").strip()
+    summary_en = str(row.get("summary_en") or "").strip()
+    attrs = str(row.get("attrs") or "").strip()
+
+    # 中英双语关键词：标题 + 卖点/规格摘要 + 规格属性(颜色等) + 类目
     # 不保留单字：Meilisearch 会把相邻单字当短语匹配，导致跨词误命中
     # （「机械手」的单字排成 `手 机` → 搜「手机」命中）；外部 keywords 串里的单字同样剔掉
-    kw_cn, kw_en = build_keywords(title_cn, title, include_single=False)
+    # 注：不把 enterprise（企业/经销商名）放进关键词，避免「贸易」「代理」「有限公司」这类噪声
+    kw_cn_toks = _gen_keywords_cn(title_cn, summary_cn, attrs, category_name_cn)
+    kw_en_toks = _gen_keywords_en(title, summary_en, category_name, title_cn, summary_cn)
+    # 英文标题缺失/翻译不全时，从中文文本里抽型号/拉丁词兜底（6C / S1 / REDMI / 4GB / 850W）
+    kw_en_toks |= set(extract_latin_tokens(title_cn)) | set(extract_latin_tokens(summary_cn))
     extra_kw = strip_single_cjk_tokens(row.get("keywords"))
-    keywords = " ".join(x for x in (extra_kw, kw_cn, kw_en) if x).strip()
+    keywords = " ".join(x for x in (
+        extra_kw,
+        " ".join(sorted(kw_cn_toks)),
+        " ".join(sorted(kw_en_toks)),
+    ) if x).strip()
 
     doc = {
         "id": _to_int(row.get("id"), -1),

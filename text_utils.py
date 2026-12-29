@@ -99,7 +99,8 @@ def strip_single_cjk_tokens(text: str) -> str:
 def extract_keywords_en(text: str, min_len: int = 3) -> str:
     """
     从英文文本提取搜索关键字。
-    分词 → 去停用词/品牌名 → 保留长度 > min_len 的 token。
+    分词 → 去停用词/品牌名 → 保留长度 > min_len 的 token；
+    带数字的型号 token（6C / S1 / 7A / 4GB / 850W）即使短于 min_len 也保留。
     返回空格分隔的关键字串。
     """
     if not text:
@@ -108,7 +109,7 @@ def extract_keywords_en(text: str, min_len: int = 3) -> str:
     tokens = re.split(r'[\s\-/,.;:()\[\]{}|]+', text.lower())
     keywords = {
         t for t in tokens
-        if len(t) > min_len
+        if (len(t) > min_len or (len(t) >= 2 and any(c.isdigit() for c in t) and any(c.isalpha() for c in t)))
         and t not in EN_STOP_WORDS
         and t not in EN_BRANDS
         and not t.isdigit()
@@ -116,6 +117,25 @@ def extract_keywords_en(text: str, min_len: int = 3) -> str:
     }
 
     return ' '.join(sorted(keywords))
+
+
+_LATIN_TOKEN_RE = re.compile(r'[A-Za-z0-9]+')
+
+
+def extract_latin_tokens(text: str) -> list[str]:
+    """从中文文本里抽出英文/型号/数字 token（如 REDMI、Black Shark、6C、S1、4GB、850W）
+
+    用于英文标题缺失时补充英文关键词。纯数字 token 丢弃，长度 >= 2。
+    """
+    out: set[str] = set()
+    for t in _LATIN_TOKEN_RE.findall(str(text or "")):
+        if len(t) < 2 or t.isdigit():
+            continue
+        low = t.lower()
+        if low in EN_STOP_WORDS or low in EN_BRANDS:
+            continue
+        out.add(low)
+    return sorted(out)
 
 
 def build_keywords(product_name_cn: str, product_name_en: str,
