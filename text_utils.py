@@ -44,11 +44,15 @@ EN_BRANDS: set[str] = {
 }
 
 
-def extract_keywords_cn(text: str, min_len: int = 2) -> str:
+def extract_keywords_cn(text: str, min_len: int = 2, include_single: bool = True) -> str:
     """
     从中文文本提取搜索关键字。
     使用字符级 bigram / trigram，过滤停用字和标点。
     返回空格分隔的关键字串，可直接存入 DB。
+
+    include_single: 是否保留单个字。Meilisearch 会把「单字相邻」当短语匹配
+      （如「机械手」的单字排成 `手 机`，搜「手机」就误命中），
+      全文检索用的 keywords 应传 False（见 text_sync.build_doc）。
     """
     if not text:
         return ''
@@ -75,11 +79,21 @@ def extract_keywords_cn(text: str, min_len: int = 2) -> str:
         kw = chars[i] + chars[i + 1] + chars[i + 2]
         keywords.add(kw)
 
-    # 也保留单个字（作为基础搜索单位）
-    for c in chars:
-        keywords.add(c)
+    # 单个字（作为基础搜索单位）；全文检索场景建议关闭
+    if include_single:
+        for c in chars:
+            keywords.add(c)
 
     return ' '.join(sorted(keywords))
+
+
+# 单个汉字 token（用于从已有 keywords 串中剔除）
+_SINGLE_CJK_TOKEN = re.compile(r'^[一-鿿]$')
+
+
+def strip_single_cjk_tokens(text: str) -> str:
+    """去掉 keywords 串里的单个汉字 token（避免单字相邻被当成短语误命中）"""
+    return ' '.join(t for t in str(text or '').split() if not _SINGLE_CJK_TOKEN.match(t))
 
 
 def extract_keywords_en(text: str, min_len: int = 3) -> str:
@@ -104,9 +118,12 @@ def extract_keywords_en(text: str, min_len: int = 3) -> str:
     return ' '.join(sorted(keywords))
 
 
-def build_keywords(product_name_cn: str, product_name_en: str) -> tuple[str, str]:
+def build_keywords(product_name_cn: str, product_name_en: str,
+                   include_single: bool = True) -> tuple[str, str]:
     """
     便捷函数：同时提取中英文关键字。
     返回 (keywords_cn, keywords_en)
+    include_single 透传给 extract_keywords_cn（全文检索场景传 False）
     """
-    return extract_keywords_cn(product_name_cn), extract_keywords_en(product_name_en)
+    return (extract_keywords_cn(product_name_cn, include_single=include_single),
+            extract_keywords_en(product_name_en))

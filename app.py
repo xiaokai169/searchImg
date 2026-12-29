@@ -655,7 +655,8 @@ def api_text_search():
     参数: q* 搜索词; limit(默认20, 最大50); page(默认1);
           category_id / category_name / price_min / price_max / in_stock 过滤;
           sort(price_asc|price_desc|sales_desc|newest 或 price:asc 等);
-          semantic_ratio(0=纯关键词, 1=纯向量, 默认 config.TEXT_SEARCH_SEMANTIC_RATIO)
+          semantic_ratio(0=关闭语义补位, >0=关键词命中不足一页时用向量补位,
+                         默认 config.TEXT_SEARCH_SEMANTIC_RATIO)
     """
     try:
         data, err = _text_search_from_request()
@@ -1059,9 +1060,9 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 <option value="newest">最新上架</option>
 </select>
 <select id="ratio">
-<option value="0.5" selected>混合检索 (0.5)</option>
-<option value="0">纯关键词</option>
-<option value="1">纯语义</option>
+<option value="0.5" selected>关键词+语义补位 (0.5)</option>
+<option value="0">仅关键词</option>
+<option value="1">语义补位优先 (1)</option>
 </select>
 <label>价格 <input id="pmin" type="number" placeholder="最低"> - <input id="pmax" type="number" placeholder="最高"></label>
 <label><input id="stock" type="checkbox"> 仅看有库存</label>

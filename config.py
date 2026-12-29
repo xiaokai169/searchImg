@@ -279,15 +279,22 @@ TEXT_EMBED_NUM_THREADS = 1        # 留核给图搜/系统
 TEXT_EMBED_QUERY_PREFIX = "query: "
 TEXT_EMBED_PASSAGE_PREFIX = "passage: "
 
-# 混合检索中向量语义的权重（0=纯关键词, 1=纯向量, 0.5=各半）
+# 混合检索中向量语义的权重（0=关闭语义补充, >0=关键词命中不足一页时用向量补位）
+# 新策略是「关键词为主、语义补缺」：语义只在关键词命中不足以填满一页时才启用，
+# 且必须与关键词命中同类型（锚定关键词命中的类目）+ 高分，避免跨类型串结果。
 TEXT_SEARCH_SEMANTIC_RATIO = 0.5
 
-# 混合检索的语义相似度门槛（余弦，0~1）
+# 语义补充的余弦门槛（0~1）
 # Meilisearch 的向量分支没有相似度阈值：关键词没命中的词会把全库"最近的邻居"
-# 都当结果返回（搜"航拍"出"心电图机"），且 estimatedTotalHits 变成全库条数
-# （前端分页变成几百页）。这里对"关键词未命中"的语义候选按余弦过滤：
-# 实测 multilingual-e5-small(量化)：相关商品约 0.87~0.90，无关商品约 0.80~0.85。
-TEXT_SEARCH_SEMANTIC_MIN_COS = float(os.environ.get("TEXT_SEARCH_SEMANTIC_MIN_COS", "0.86"))
+# 都当结果返回（搜"航拍"出"心电图机"）。这里对语义补位的候选做双门槛过滤：
+#   1) 绝对门槛：sim >= TEXT_SEARCH_SEMANTIC_MIN_COS
+#      multilingual-e5-small(量化) 对同领域无关商品普遍给 0.85~0.88（搜"手机"→
+#      移动电源 0.8734、C 形臂 X 光机 0.8678），真正匹配约 0.89~0.90，
+#      0.86 挡不住噪声，提到 0.88（宁可少不可错）。
+#   2) 相对门槛：sim >= 本轮最高分 - TEXT_SEARCH_SEMANTIC_REL_MARGIN
+#      分数分布被压缩时，只有接近本轮最高分（真实命中）的近邻才放行。
+TEXT_SEARCH_SEMANTIC_MIN_COS = float(os.environ.get("TEXT_SEARCH_SEMANTIC_MIN_COS", "0.88"))
+TEXT_SEARCH_SEMANTIC_REL_MARGIN = float(os.environ.get("TEXT_SEARCH_SEMANTIC_REL_MARGIN", "0.02"))
 
 # 品类共识过滤（解决"标题带关键词但实为无关品类"的关键词堆砌）
 # 做法同图搜的共识重排：用首轮 top-N 结果按 category_id / category_name 投票，

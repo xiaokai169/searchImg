@@ -11,6 +11,7 @@ import requests
 from config import (
     MEILI_URL, MEILI_MASTER_KEY, MEILI_PRODUCTS_INDEX, TEXT_EMBED_DIM,
     TEXT_SEARCH_SEMANTIC_RATIO, TEXT_SEARCH_SEMANTIC_MIN_COS,
+    TEXT_SEARCH_SEMANTIC_REL_MARGIN,
     TEXT_SEARCH_CATEGORY_CONSENSUS, TEXT_SEARCH_CATEGORY_CONSENSUS_TOP_N,
     TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE,
 )
@@ -208,6 +209,31 @@ def _probe_dominant_categories(idx: str, payload: dict) -> tuple[list[int], list
     return dom_ids, dom_names
 
 
+def _category_clause(ids, names) -> str:
+    """类目集合 → Meilisearch filter 子句（category_id / category_name 用 OR 合并）"""
+    clauses = []
+    if ids:
+        clauses.append("category_id IN [" + ", ".join(str(c) for c in ids) + "]")
+    if names:
+        clauses.append("category_name IN [" + ", ".join(_quote(n) for n in names) + "]")
+    if not clauses:
+        return ""
+    return clauses[0] if len(clauses) == 1 else "(" + " OR ".join(clauses) + ")"
+
+
+def _categories_of_hits(hits) -> tuple[list[int], list[str]]:
+    """提取一批结果里出现的类目，作为语义补位的「类型锚」"""
+    ids, names = set(), set()
+    for h in hits:
+        raw_id = str(h.get("category_id") or "").strip()
+        if raw_id.lstrip("-").isdigit() and int(raw_id) > 0:
+            ids.add(int(raw_id))
+        name = str(h.get("category_name") or "").strip()
+        if name:
+            names.add(name)
+    return sorted(ids), sorted(names)
+
+
 def search(query: str, limit: int = 20, page: int = 1,
            category_id=None, category_name=None,
            price_min=None, price_max=None, in_stock=None,
@@ -215,12 +241,15 @@ def search(query: str, limit: int = 20, page: int = 1,
            use_category_consensus: bool | None = None,
            index: str | None = None) -> dict:
     """
-    混合检索：关键词匹配 + 向量语义相似度，由 Meilisearch 融合排序。
+    关键词为主 + 语义补缺的检索。
 
-    semantic_ratio: 0=纯关键词, 1=纯向量, None=config.TEXT_SEARCH_SEMANTIC_RATIO
-    use_category_consensus: None=按 config 开关；False 可单次关闭
-      用首轮 top-N 结果的类目投票识别"查询意图类目"，并过滤掉跑偏类目的
-      商品（如标题堆砌"无人机"的厨房用品）。
+    - 关键词（title / title_cn / keywords）为主：命中足够填满一页时只返回关键词结果；
+    - 语义（向量）只在关键词命中不足一页时补位，且必须：
+        1) 与关键词命中同类型（锚定关键词命中商品的类目）；
+        2) 相似度高（绝对门槛 + 相对本轮最高分的门槛，见 config）；
+    - semantic_ratio: 0=关闭语义补充；>0 时允许语义补位（也作为混合融合权重）
+    - use_category_consensus: None=按 config 开关；True 时用首轮 top-N 结果的类目
+      投票识别"查询意图类目"并过滤（强类型约束，类目树干净的数据才建议开）。
     """
     query = (query or "").strip()
     if not query:
@@ -233,29 +262,15 @@ def search(query: str, limit: int = 20, page: int = 1,
     ratio = TEXT_SEARCH_SEMANTIC_RATIO if semantic_ratio is None else float(semantic_ratio)
     ratio = max(0.0, min(1.0, ratio))
 
-    payload = {
-        "q": query,
-        "limit": limit,
-        "offset": (page - 1) * limit,
-        "attributesToRetrieve": DOC_FIELDS,
-    }
     filt = build_filter(category_id, category_name, price_min, price_max, in_stock)
-    if filt:
-        payload["filter"] = filt
     sort_expr = _normalize_sort(sort)
-    if sort_expr:
-        payload["sort"] = [sort_expr]
 
-    mode = "keyword"
+    qvec = None
     if ratio > 0:
         from text_embedder import get_text_embedder
-        qvec = get_text_embedder().embed_query(query)
-        payload["vector"] = [float(x) for x in qvec]
-        payload["hybrid"] = {"embedder": EMBEDDER_NAME, "semanticRatio": ratio}
-        payload["retrieveVectors"] = True     # 结果带回向量，用于下面的相似度过滤
-        mode = "hybrid" if ratio < 1 else "vector"
+        qvec = [float(x) for x in get_text_embedder().embed_query(query)]
 
-    # 品类共识：调用方没指定类目时，按 top-N 投票找主导类目再加类目过滤
+    # 品类共识（显式开启）：首轮 top-N 类目投票 → 主导类目并入过滤条件
     consensus_applied = False
     consensus_ids: list[int] = []
     consensus_names: list[str] = []
@@ -263,17 +278,14 @@ def search(query: str, limit: int = 20, page: int = 1,
                       if use_category_consensus is None else use_category_consensus)
     if want_consensus and category_id in (None, "") and not category_name:
         try:
-            dom_ids, dom_names = _probe_dominant_categories(idx, payload)
-            clauses = []
-            if dom_ids:
-                clauses.append("category_id IN [" + ", ".join(str(c) for c in dom_ids) + "]")
-            if dom_names:
-                clauses.append("category_name IN [" + ", ".join(_quote(n) for n in dom_names) + "]")
-            if clauses:
-                clause = " OR ".join(clauses)
-                if len(clauses) > 1:
-                    clause = f"({clause})"
-                payload["filter"] = f"{filt} AND {clause}" if filt else clause
+            probe_payload = {"q": query}
+            if qvec is not None:
+                probe_payload["vector"] = qvec
+                probe_payload["hybrid"] = {"embedder": EMBEDDER_NAME, "semanticRatio": ratio}
+            dom_ids, dom_names = _probe_dominant_categories(idx, probe_payload)
+            clause = _category_clause(dom_ids, dom_names)
+            if clause:
+                filt = f"{filt} AND {clause}" if filt else clause
                 consensus_applied = True
                 consensus_ids, consensus_names = dom_ids, dom_names
         except Exception:
@@ -281,63 +293,100 @@ def search(query: str, limit: int = 20, page: int = 1,
             consensus_applied = False
             consensus_ids, consensus_names = [], []
 
-    data = _request("POST", f"/indexes/{idx}/search", payload, timeout=30)
-    hits = data.get("hits", [])
-    total = data.get("estimatedTotalHits", len(hits))
+    # ---------- 1) 关键词检索（当前页）----------
+    kw_payload = {
+        "q": query,
+        "limit": limit,
+        "offset": (page - 1) * limit,
+        "attributesToRetrieve": DOC_FIELDS,
+    }
+    if filt:
+        kw_payload["filter"] = filt
+    if sort_expr:
+        kw_payload["sort"] = [sort_expr]
+    kw_data = _request("POST", f"/indexes/{idx}/search", kw_payload, timeout=30)
+    kw_hits = kw_data.get("hits", [])
+    kw_total = kw_data.get("estimatedTotalHits", len(kw_hits)) or 0
 
-    if ratio > 0:
-        # 混合检索的两个 Meilisearch 行为要修正：
-        # 1) 向量分支没有相似度阈值 —— 关键词没命中的"最近邻"也会混进结果
-        #    （搜"航拍"能出"心电图机"）；
-        # 2) estimatedTotalHits 把全库文档都算进来 —— total 变成全库条数，
-        #    前端分页显示几百页。
-        # 处理：再跑一次纯关键词查询，拿关键词命中数(当 total)和当前页的关键词命中 id；
-        #      关键词未命中的语义候选，余弦相似度 >= 阈值才保留。
-        qvec_list = payload["vector"]
-        kw_payload = {k: v for k, v in payload.items()
-                      if k not in ("vector", "hybrid", "retrieveVectors")}
-        kw_payload["limit"] = (page - 1) * limit + limit
-        kw_payload["attributesToRetrieve"] = ["id"]
-        try:
-            kw_probe = _request("POST", f"/indexes/{idx}/search", kw_payload, timeout=30)
-        except MeiliError:
-            kw_probe = {}
-        kw_total = kw_probe.get("estimatedTotalHits", 0) or 0
-        kw_ids = {h.get("id") for h in kw_probe.get("hits", [])}
+    results = kw_hits
+    total = kw_total
+    used_semantic = False
 
-        kept = []
-        for h in hits:
-            vec = ((h.get("_vectors") or {}).get(EMBEDDER_NAME) or {}).get("embeddings")
-            h.pop("_vectors", None)
-            if h.get("id") in kw_ids:
-                kept.append(h)
-            elif vec:
-                sim = sum(a * b for a, b in zip(qvec_list, vec[0]))
-                if sim >= TEXT_SEARCH_SEMANTIC_MIN_COS:
-                    kept.append(h)
+    # ---------- 2) 语义补位（只有关键词命中不足一页时才启用）----------
+    if ratio > 0 and qvec is not None and kw_total < limit:
+        needed = limit - len(kw_hits)
+        if needed > 0:
+            # 类型锚：关键词命中商品所在类目（翻页后 kw_hits 可能为空，用首页补锚）
+            anchor_hits = kw_hits
+            if not anchor_hits and page > 1:
+                try:
+                    anchor_probe = _request("POST", f"/indexes/{idx}/search", {
+                        "q": query, "limit": limit, "offset": 0,
+                        "attributesToRetrieve": ["id", "category_id", "category_name"],
+                        **({"filter": filt} if filt else {}),
+                    }, timeout=30)
+                    anchor_hits = anchor_probe.get("hits", [])
+                except MeiliError:
+                    anchor_hits = []
+            anchor_ids, anchor_names = _categories_of_hits(anchor_hits)
+            anchor_clause = _category_clause(anchor_ids, anchor_names)
+            sem_filter = filt
+            if anchor_clause:
+                sem_filter = f"{filt} AND {anchor_clause}" if filt else anchor_clause
 
-        # 关键词命中少而语义近邻多时，混合排序会把关键词命中的商品挤出 top-N
-        # （如搜 "耳机"/"medicines"），过滤后页面会空。用关键词结果补齐当前页，
-        # 关键词命中的排在最前面。
-        if len(kept) < limit and kw_total > 0:
-            fill_payload = {k: v for k, v in payload.items()
-                            if k not in ("vector", "hybrid", "retrieveVectors")}
-            fill_payload["offset"] = (page - 1) * limit
-            fill_payload["limit"] = limit
+            # 固定从第 0 条取一批语义候选（同一批候选算出稳定的 total 与分页切片）
+            fetch_limit = min(100, max(limit * 4, 20))
+            sem_payload = {
+                "q": query,
+                "limit": fetch_limit,
+                "offset": 0,
+                "vector": qvec,
+                "hybrid": {"embedder": EMBEDDER_NAME, "semanticRatio": ratio},
+                "retrieveVectors": True,     # 结果带回向量，用于下面的相似度过滤
+                "attributesToRetrieve": DOC_FIELDS,
+            }
+            if sem_filter:
+                sem_payload["filter"] = sem_filter
+            if sort_expr:
+                sem_payload["sort"] = [sort_expr]
             try:
-                fill = _request("POST", f"/indexes/{idx}/search", fill_payload, timeout=30)
+                sem_data = _request("POST", f"/indexes/{idx}/search", sem_payload, timeout=30)
             except MeiliError:
-                fill = {}
-            seen = {h.get("id") for h in kept}
-            extra = [h for h in fill.get("hits", []) if h.get("id") not in seen]
-            kept = extra[:limit - len(kept)] + kept
+                sem_data = {}
 
-        hits = kept
-        total = max(kw_total, len(hits))
+            # 语义候选 → 计算余弦 → 双门槛（绝对 + 相对本轮最高分）过滤
+            # 关键词命中的 id 全部排除（翻页时 kw_hits 为空，用首页锚点里的 id）
+            kw_ids = {h.get("id") for h in anchor_hits}
+            sims: list[tuple[float | None, dict]] = []
+            for h in sem_data.get("hits", []):
+                vec = ((h.get("_vectors") or {}).get(EMBEDDER_NAME) or {}).get("embeddings")
+                h.pop("_vectors", None)
+                sim = sum(a * b for a, b in zip(qvec, vec[0])) if vec else None
+                sims.append((sim, h))
+            top_sim = max((s for s, _ in sims if s is not None), default=0.0)
+            min_sim = max(TEXT_SEARCH_SEMANTIC_MIN_COS,
+                          top_sim - TEXT_SEARCH_SEMANTIC_REL_MARGIN)
+            kept = [(sim, h) for sim, h in sims
+                    if sim is not None and sim >= min_sim and h.get("id") not in kw_ids]
+            if not sort_expr:
+                # 无显式排序时：越相似的语义补位排越前
+                kept.sort(key=lambda x: x[0], reverse=True)
+            if kept:
+                used_semantic = True
+                # 关键词结果排前，语义补位接在后面；翻页按整体偏移切片
+                sem_start = max(0, (page - 1) * limit - kw_total)
+                add = [h for _, h in kept[sem_start:sem_start + needed]]
+                results = kw_hits + add
+                total = kw_total + len(kept)
+
+    if used_semantic:
+        mode = "hybrid" if ratio < 1 else "vector"
+    else:
+        mode = "keyword"
 
     return {
         "query": query,
-        "results": hits,
+        "results": results,
         "total": total,
         "limit": limit,
         "page": page,
@@ -346,7 +395,7 @@ def search(query: str, limit: int = 20, page: int = 1,
         "category_consensus_applied": consensus_applied,
         "category_consensus_ids": consensus_ids,
         "category_consensus_names": consensus_names,
-        "processing_time_ms": data.get("processingTimeMs"),
+        "processing_time_ms": kw_data.get("processingTimeMs"),
     }
 
 

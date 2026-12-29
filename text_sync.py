@@ -25,7 +25,7 @@ from config import (
     MALL_PRODUCT_SQL, MEILI_PRODUCTS_INDEX, TEXT_EMBED_BATCH_SIZE,
     ARAB_BEE_API_URL, ARAB_BEE_TOKEN, SYNC_PAGE_SIZE, DATABASE_PATH,
 )
-from text_utils import build_keywords
+from text_utils import build_keywords, strip_single_cjk_tokens
 import text_search
 
 
@@ -313,8 +313,10 @@ def build_doc(row: dict) -> tuple[dict, str]:
     category_name_cn = str(row.get("category_name_cn") or "").strip()
 
     # 复用图搜的关键词提取（中英文 n-gram），作为 keywords 字段补充召回
-    kw_cn, kw_en = build_keywords(title_cn, title)
-    extra_kw = str(row.get("keywords") or "").strip()
+    # 不保留单字：Meilisearch 会把相邻单字当短语匹配，导致跨词误命中
+    # （「机械手」的单字排成 `手 机` → 搜「手机」命中）；外部 keywords 串里的单字同样剔掉
+    kw_cn, kw_en = build_keywords(title_cn, title, include_single=False)
+    extra_kw = strip_single_cjk_tokens(row.get("keywords"))
     keywords = " ".join(x for x in (extra_kw, kw_cn, kw_en) if x).strip()
 
     doc = {
