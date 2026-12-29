@@ -14,6 +14,7 @@ from config import (
     TEXT_SEARCH_SEMANTIC_REL_MARGIN,
     TEXT_SEARCH_CATEGORY_CONSENSUS, TEXT_SEARCH_CATEGORY_CONSENSUS_TOP_N,
     TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE,
+    TEXT_SEARCH_CATEGORY_CONSENSUS_PATH_MIN_SHARE,
 )
 
 # 返回给前端的字段（不返回 _vectors，避免几百个浮点占满响应）
@@ -182,38 +183,61 @@ def _normalize_sort(sort: str | None) -> str | None:
     return f"{field}:{direction}"
 
 
-def _probe_dominant_categories(idx: str, payload: dict) -> tuple[list[int], list[str]]:
-    """品类共识探测：拿首轮 top-N 结果按类目投票，返回 (主导类目 id 列表, 主导类目名列表)
+def _probe_dominant_categories(idx: str, payload: dict):
+    """品类共识探测：拿首轮 top-N 结果按类目投票。
 
-    优先按 category_id（数值）投票；文档没有 category_id（如数据源来自
-    Arab-Bee 接口/images.db 只有类目名）时退回按 category_name 投票。
+    返回 (主导类目路径, 路径过滤字段, 主导顶层大类, 大类过滤字段)。
+    - 类目路径 category_path_cn（如「电子产品 / 手机」，唯一）：占比 >= PATH_MIN_SHARE 才算主导；
+    - 路径不够集中时（如「椅子」散在 书房/办公、客厅家具 等多个子类）用顶层大类
+      top_category_cn（如「家居家具」，占比 >= MIN_SHARE）兜底，避免过细的子类把同类商品切碎；
+    - 老索引没有路径/大类字段时回退到 category_name 投票并用 category_name 过滤。
+    探测查询与主查询一样用 matchingStrategy=all，避免丢词补位的结果污染投票。
     """
     probe_payload = {
         k: payload[k] for k in ("q", "vector", "hybrid") if k in payload
     }
+    probe_payload["matchingStrategy"] = "all"
     probe_payload["limit"] = TEXT_SEARCH_CATEGORY_CONSENSUS_TOP_N
-    probe_payload["attributesToRetrieve"] = ["category_id", "category_name"]
+    probe_payload["attributesToRetrieve"] = [
+        "id", "category_id", "category_name", "category_path_cn", "top_category_cn",
+    ]
     probe = _request("POST", f"/indexes/{idx}/search", probe_payload, timeout=30)
 
-    id_counts: Counter = Counter()
-    name_counts: Counter = Counter()
+    path_counts: Counter = Counter()
+    top_counts: Counter = Counter()
+    path_real = top_real = False
     for h in probe.get("hits", []):
-        raw_id = str(h.get("category_id") or "").strip()
-        cid = int(raw_id) if raw_id.lstrip("-").isdigit() else 0
-        name = str(h.get("category_name") or "").strip()
-        if cid > 0:
-            id_counts[cid] += 1
-        elif name:
-            name_counts[name] += 1
+        raw_path = str(h.get("category_path_cn") or "").strip()
+        raw_top = str(h.get("top_category_cn") or "").strip()
+        fallback = str(h.get("category_name") or "").strip()
+        if raw_path:
+            path_real = True
+        if raw_top:
+            top_real = True
+        path = raw_path or fallback
+        top = raw_top or fallback
+        if path:
+            path_counts[path] += 1
+        if top:
+            top_counts[top] += 1
 
-    counted = sum(id_counts.values()) + sum(name_counts.values())
+    path_field = "category_path_cn" if path_real else "category_name"
+    top_field = "top_category_cn" if top_real else "category_name"
+    counted = sum(path_counts.values())
     if counted < 2:
-        return [], []
-    dom_ids = [cid for cid, c in id_counts.items()
-               if c / counted >= TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE]
-    dom_names = [n for n, c in name_counts.items()
-                 if c / counted >= TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE]
-    return dom_ids, dom_names
+        return [], path_field, [], top_field
+    dom_paths = [p for p, c in path_counts.items()
+                 if c / counted >= TEXT_SEARCH_CATEGORY_CONSENSUS_PATH_MIN_SHARE]
+    dom_tops = [t for t, c in top_counts.items()
+                if c / counted >= TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE]
+    return dom_paths, path_field, dom_tops, top_field
+
+
+def _in_clause(field: str, values) -> str:
+    """字符串字段 IN (...) 过滤子句"""
+    if not values:
+        return ""
+    return f"{field} IN [" + ", ".join(_quote(v) for v in values) + "]"
 
 
 def _category_clause(ids, names) -> str:
@@ -277,7 +301,7 @@ def search(query: str, limit: int = 20, page: int = 1,
         from text_embedder import get_text_embedder
         qvec = [float(x) for x in get_text_embedder().embed_query(query)]
 
-    # 品类共识（显式开启）：首轮 top-N 类目投票 → 主导类目并入过滤条件
+    # 品类共识：首轮 top-N 类目投票 → 主导类目路径(细)或顶层大类(粗)并入过滤条件
     consensus_applied = False
     consensus_ids: list[int] = []
     consensus_names: list[str] = []
@@ -289,12 +313,19 @@ def search(query: str, limit: int = 20, page: int = 1,
             if qvec is not None:
                 probe_payload["vector"] = qvec
                 probe_payload["hybrid"] = {"embedder": EMBEDDER_NAME, "semanticRatio": ratio}
-            dom_ids, dom_names = _probe_dominant_categories(idx, probe_payload)
-            clause = _category_clause(dom_ids, dom_names)
+            dom_paths, path_field, dom_tops, top_field = _probe_dominant_categories(idx, probe_payload)
+            clause = ""
+            if dom_paths:
+                # 类目路径足够集中（如「手机」→ 电子产品 / 手机）：按细类目过滤
+                clause = _in_clause(path_field, dom_paths)
+                consensus_names = dom_paths
+            elif dom_tops:
+                # 路径分散（如「椅子」→ 家居家具 多个子类）：按顶层大类兜底过滤
+                clause = _in_clause(top_field, dom_tops)
+                consensus_names = dom_tops
             if clause:
                 filt = f"{filt} AND {clause}" if filt else clause
                 consensus_applied = True
-                consensus_ids, consensus_names = dom_ids, dom_names
         except Exception:
             # 探测失败不阻断正常搜索
             consensus_applied = False

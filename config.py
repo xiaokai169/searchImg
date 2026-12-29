@@ -300,18 +300,20 @@ TEXT_SEARCH_SEMANTIC_RATIO = float(os.environ.get("TEXT_SEARCH_SEMANTIC_RATIO", 
 TEXT_SEARCH_SEMANTIC_MIN_COS = float(os.environ.get("TEXT_SEARCH_SEMANTIC_MIN_COS", "0.88"))
 TEXT_SEARCH_SEMANTIC_REL_MARGIN = float(os.environ.get("TEXT_SEARCH_SEMANTIC_REL_MARGIN", "0.02"))
 
-# 品类共识过滤（解决"标题带关键词但实为无关品类"的关键词堆砌）
-# 做法同图搜的共识重排：用首轮 top-N 结果按 category_id / category_name 投票，
-# 找出占比 >= MIN_SHARE 的主导类目，再带类目过滤重查。
-#
-# ⚠️ 默认关闭：实测 Arab-Bee 数据的类目不可靠 —— 同一类商品散在多个类目
-# （无人机分布在 Industrial Manufacturing / Electronics & Appliances /
-#  Camera, Photo & Accessories / Agricultural Machinery 四个类目，38 个无人机
-#  商品被切到只剩 17 个）。只有商城自己的类目树干净时才建议打开。
+# 品类共识过滤（解决"标题带关键词但实为无关品类"的关键词堆砌/跨类型）
+# 做法：用首轮 top-N 结果按类目投票找"查询意图类目"，再带类目过滤重查。
+# 商品类目已统一到商城 app_category 新分类树（category_path_cn 唯一路径 +
+# top_category_cn 顶层大类），所以可以分两级投票：
+#   1) 先按 category_path_cn（细类目，如「电子产品 / 手机」）投票，
+#      占比 >= PATH_MIN_SHARE 才采用（精准，如「手机」只留 电子产品/手机）；
+#   2) 路径不够集中时按 top_category_cn（顶层大类，如「家居家具」）兜底，
+#      占比 >= MIN_SHARE 采用（如「椅子」散在 书房/办公、客厅家具 等多个子类时，
+#      按大类过滤不会把同类商品切碎）。
 # 单次请求可用接口参数 category_consensus=1/0 强制开/关（不用改配置重启）。
-TEXT_SEARCH_CATEGORY_CONSENSUS = False
-TEXT_SEARCH_CATEGORY_CONSENSUS_TOP_N = 10      # 用前多少条结果投票
-TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE = 0.5  # 主导类目最低占比（平票时两个类目都保留）
+TEXT_SEARCH_CATEGORY_CONSENSUS = True
+TEXT_SEARCH_CATEGORY_CONSENSUS_TOP_N = 10            # 用前多少条结果投票
+TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE = 0.5       # 顶层大类主导占比
+TEXT_SEARCH_CATEGORY_CONSENSUS_PATH_MIN_SHARE = 0.6  # 细类目路径主导占比（更严，不够集中则退回大类）
 
 # 商城 MySQL（text_sync.py 用；连接信息走环境变量，不写死在代码里）
 MALL_DB_HOST = os.environ.get("MALL_DB_HOST", "127.0.0.1")
