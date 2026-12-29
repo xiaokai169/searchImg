@@ -26,6 +26,7 @@ from config import (
     ARAB_BEE_API_URL, ARAB_BEE_TOKEN, SYNC_PAGE_SIZE, DATABASE_PATH,
 )
 from text_utils import build_keywords, strip_single_cjk_tokens
+from category_clean import clean_category
 import text_search
 
 
@@ -296,13 +297,33 @@ def fetch_products_from_image_db(ids=None) -> list[dict]:
     return out
 
 
+def apply_category_clean(row: dict) -> dict:
+    """按清洗后的标准类目表（category_clean）归一化一行商品的类目字段。
+
+    同步拿到数据后先做这一步：用 app_category 清洗表纠正/补全类目名、类目路径、
+    顶层类目，再进入建文档、算向量等后续流程。
+    """
+    info = clean_category(
+        category_id=row.get("category_id"),
+        name_cn=row.get("category_name_cn"),
+        name_en=row.get("category_name"),
+    )
+    row.update(info)
+    return row
+
+
 def fetch_products(ids=None, source: str = "db") -> list[dict]:
-    """按数据源取商品: db=商城MySQL, api=Arab-Bee产品接口, image-db=图搜 data/images.db"""
+    """按数据源取商品: db=商城MySQL, api=Arab-Bee产品接口, image-db=图搜 data/images.db
+
+    拿到数据后先统一做类目清洗（apply_category_clean），再做后续建文档/算向量/写入。
+    """
     if source == "api":
-        return fetch_products_from_api(ids)
-    if source == "image-db":
-        return fetch_products_from_image_db(ids)
-    return fetch_products_db(ids)
+        rows = fetch_products_from_api(ids)
+    elif source == "image-db":
+        rows = fetch_products_from_image_db(ids)
+    else:
+        rows = fetch_products_db(ids)
+    return [apply_category_clean(r) for r in rows]
 
 
 def build_doc(row: dict) -> tuple[dict, str]:
@@ -327,6 +348,10 @@ def build_doc(row: dict) -> tuple[dict, str]:
         "category_id": _to_int(row.get("category_id"), 0),
         "category_name": category_name,
         "category_name_cn": category_name_cn,
+        "category_path_cn": str(row.get("category_path_cn") or "").strip(),
+        "category_path_en": str(row.get("category_path_en") or "").strip(),
+        "top_category_cn": str(row.get("top_category_cn") or "").strip(),
+        "top_category_en": str(row.get("top_category_en") or "").strip(),
         "price": _to_float(row.get("price"), 0.0),
         "stock": _to_int(row.get("stock"), 0),
         "sales": _to_int(row.get("sales"), 0),

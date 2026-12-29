@@ -5,7 +5,10 @@ __pycache__/
 dist/
 
 # 数据文件（本地生成，不上传）
-data/
+data/*
+# 类目数据与清洗结果需要入库（同步时用来归一化类目）
+!data/app_category.jsonl
+!data/app_category_clean.json
 uploads/
 *.db
 *.bin
