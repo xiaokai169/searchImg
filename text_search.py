@@ -294,10 +294,15 @@ def search(query: str, limit: int = 20, page: int = 1,
             consensus_ids, consensus_names = [], []
 
     # ---------- 1) 关键词检索（当前页）----------
+    # matchingStrategy=all：必须命中查询的所有词。默认策略 "last" 在全词命中不足时
+    # 会丢掉末尾词、用只命中一部分词的结果补位（「蓝牙耳机」丢「耳机」→ 出蓝牙锁、
+    # 「洗衣机」丢「机」→ 出洗衣液、「washing machine」→ 洗手衣/洁面乳），
+    # 全词命中不了时宁可返回空，也不混入别的类型。
     kw_payload = {
         "q": query,
         "limit": limit,
         "offset": (page - 1) * limit,
+        "matchingStrategy": "all",
         "attributesToRetrieve": DOC_FIELDS,
     }
     if filt:
@@ -322,6 +327,7 @@ def search(query: str, limit: int = 20, page: int = 1,
                 try:
                     anchor_probe = _request("POST", f"/indexes/{idx}/search", {
                         "q": query, "limit": limit, "offset": 0,
+                        "matchingStrategy": "all",
                         "attributesToRetrieve": ["id", "category_id", "category_name"],
                         **({"filter": filt} if filt else {}),
                     }, timeout=30)
@@ -340,6 +346,7 @@ def search(query: str, limit: int = 20, page: int = 1,
                 "q": query,
                 "limit": fetch_limit,
                 "offset": 0,
+                "matchingStrategy": "all",
                 "vector": qvec,
                 "hybrid": {"embedder": EMBEDDER_NAME, "semanticRatio": ratio},
                 "retrieveVectors": True,     # 结果带回向量，用于下面的相似度过滤
