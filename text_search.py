@@ -19,6 +19,8 @@ from config import (
     TEXT_SEARCH_CATEGORY_CONSENSUS_MIN_SHARE,
     TEXT_SEARCH_CATEGORY_CONSENSUS_PATH_MIN_SHARE,
     TEXT_SEARCH_CATEGORY_CONSENSUS_FALLBACK_SHARE,
+    TEXT_SEARCH_AMBIGUOUS_ENABLED, TEXT_SEARCH_AMBIGUOUS_MIN_COUNT,
+    TEXT_SEARCH_AMBIGUOUS_SECOND_RATIO, TEXT_SEARCH_AMBIGUOUS_MAX_OPTIONS,
     TEXT_SEARCH_TAXONOMY_MIN_HITS,
     TEXT_SEARCH_RERANK_ENABLED, TEXT_SEARCH_RERANK_MIN_POOL,
     TEXT_SEARCH_RERANK_WEIGHTS,
@@ -157,8 +159,12 @@ def _quote(value: str) -> str:
 
 
 def build_filter(category_id=None, category_name=None,
-                 price_min=None, price_max=None, in_stock=None) -> str:
-    """拼 Meilisearch filter 表达式；参数非法时抛 ValueError（接口层转 400）"""
+                 price_min=None, price_max=None, in_stock=None,
+                 category_path_cn=None, top_category_cn=None) -> str:
+    """拼 Meilisearch filter 表达式；参数非法时抛 ValueError（接口层转 400）
+
+    category_path_cn / top_category_cn 支持单个值或列表（跨品类下拉选中的候选大类走这里过滤）。
+    """
     clauses = []
     if category_id not in (None, ""):
         try:
@@ -167,6 +173,14 @@ def build_filter(category_id=None, category_name=None,
             raise ValueError(f"category_id 非法: {category_id}")
     if category_name:
         clauses.append(f"category_name = {_quote(category_name)}")
+    for field, value in (("category_path_cn", category_path_cn),
+                         ("top_category_cn", top_category_cn)):
+        if value in (None, "", [], ()):
+            continue
+        values = value if isinstance(value, (list, tuple, set)) else [value]
+        values = [str(v).strip() for v in values if str(v).strip()]
+        if values:
+            clauses.append(field + " IN [" + ", ".join(_quote(v) for v in values) + "]")
     if price_min not in (None, ""):
         try:
             clauses.append(f"price >= {float(price_min)}")
@@ -264,6 +278,43 @@ def _in_clause(field: str, values) -> str:
     if not values:
         return ""
     return f"{field} IN [" + ", ".join(_quote(v) for v in values) + "]"
+
+
+def _ambiguous_top_options(idx: str, query: str, filt: str) -> list[dict]:
+    """跨品类候选（下拉选项）：对同一查询 + 过滤条件的结果集按 top_category_cn 做 facet 统计。
+
+    仅当同时满足以下条件才返回选项（否则返回 []，不打扰用户）：
+      - 命中数 >= TEXT_SEARCH_AMBIGUOUS_MIN_COUNT 的顶层大类 >= 2 个；
+      - 且第二大类命中数 / 第一大类命中数 >= TEXT_SEARCH_AMBIGUOUS_SECOND_RATIO。
+    每个选项: {"label", "field": "top_category_cn", "value", "count"}
+    （field/value 直接作为前端过滤参数回传：?top_category_cn=xxx）
+    """
+    if not TEXT_SEARCH_AMBIGUOUS_ENABLED:
+        return []
+    payload = {
+        "q": query,
+        "limit": 0,                          # 只要 facet 计数，不要 hit
+        "matchingStrategy": "all",           # 与主检索口径一致
+        "facets": ["top_category_cn"],
+    }
+    if filt:
+        payload["filter"] = filt
+    data = _request("POST", f"/indexes/{idx}/search", payload, timeout=30)
+    dist = (data.get("facetDistribution") or {}).get("top_category_cn") or {}
+    ranked = sorted(
+        ((str(k), int(v or 0)) for k, v in dist.items() if k),
+        key=lambda kv: (-kv[1], kv[0]),
+    )
+    qualified = [(name, cnt) for name, cnt in ranked
+                 if cnt >= TEXT_SEARCH_AMBIGUOUS_MIN_COUNT]
+    if len(qualified) < 2:
+        return []
+    if qualified[1][1] / qualified[0][1] < TEXT_SEARCH_AMBIGUOUS_SECOND_RATIO:
+        return []
+    return [
+        {"label": name, "field": "top_category_cn", "value": name, "count": cnt}
+        for name, cnt in qualified[:TEXT_SEARCH_AMBIGUOUS_MAX_OPTIONS]
+    ]
 
 
 def _category_clause(ids, names) -> str:
@@ -415,6 +466,7 @@ def search(query: str, limit: int = 20, page: int = 1,
            price_min=None, price_max=None, in_stock=None,
            sort=None, semantic_ratio: float | None = None,
            use_category_consensus: bool | None = None,
+           category_path_cn=None, top_category_cn=None,
            index: str | None = None) -> dict:
     """
     关键词为主 + 语义补缺的检索。
@@ -428,6 +480,11 @@ def search(query: str, limit: int = 20, page: int = 1,
       >0 时允许语义补位（也作为混合融合权重）
     - use_category_consensus: None=按 config 开关；True 时用首轮 top-N 结果的类目
       投票识别"查询意图类目"并过滤（强类型约束，类目树干净的数据才建议开）。
+    - category_path_cn / top_category_cn: 按类目路径/顶层大类过滤（跨品类下拉选中项），
+      显式传入时跳过品类共识探测。
+    - 跨品类：结果跨多个顶层大类（且没有单一主导）时，响应里 ambiguous=True 并带
+      category_options（候选大类 + 条数），前端可展示下拉让用户选，选中后带
+      top_category_cn=<value> 重搜。
     """
     query = (query or "").strip()
     if not query:
@@ -440,7 +497,10 @@ def search(query: str, limit: int = 20, page: int = 1,
     ratio = TEXT_SEARCH_SEMANTIC_RATIO if semantic_ratio is None else float(semantic_ratio)
     ratio = max(0.0, min(1.0, ratio))
 
-    filt = build_filter(category_id, category_name, price_min, price_max, in_stock)
+    explicit_cat = (category_id not in (None, "") or bool(category_name)
+                    or bool(category_path_cn) or bool(top_category_cn))
+    filt = build_filter(category_id, category_name, price_min, price_max, in_stock,
+                        category_path_cn=category_path_cn, top_category_cn=top_category_cn)
     sort_expr = _normalize_sort(sort)
 
     qvec = None
@@ -458,7 +518,7 @@ def search(query: str, limit: int = 20, page: int = 1,
     consensus_names: list[str] = []
     want_consensus = (TEXT_SEARCH_CATEGORY_CONSENSUS
                       if use_category_consensus is None else use_category_consensus)
-    if want_consensus and category_id in (None, "") and not category_name:
+    if want_consensus and not explicit_cat:
         try:
             clause, names = "", []
             tax = match_categories_by_name(query)
@@ -536,6 +596,18 @@ def search(query: str, limit: int = 20, page: int = 1,
         kw_hits = _rerank_hits(kw_hits, query)
         start = (page - 1) * limit
         kw_hits = kw_hits[start:start + limit]
+
+    # 跨品类候选（下拉）：共识没定出单一类目时才判断是否歧义
+    # （没用类目过滤 / 用了多个候选类目 union 过滤；单一类目过滤不可能跨品类）。
+    # 用户已显式传类目参数（含下拉选中的 top_category_cn）时不再返回选项；
+    # 关键词 0 命中（走语义回退）时不判断，省一次 facet 请求。
+    ambiguous_options: list[dict] = []
+    if (kw_total > 0 and want_consensus and not explicit_cat
+            and (not consensus_applied or len(consensus_names) >= 2)):
+        try:
+            ambiguous_options = _ambiguous_top_options(idx, query, filt)
+        except Exception:
+            ambiguous_options = []   # 探测失败不影响正常搜索
 
     results = kw_hits
     total = kw_total
@@ -625,7 +697,9 @@ def search(query: str, limit: int = 20, page: int = 1,
             category_id=category_id, category_name=category_name,
             price_min=price_min, price_max=price_max, in_stock=in_stock,
             sort=sort, semantic_ratio=TEXT_SEARCH_SEMANTIC_FALLBACK_RATIO,
-            use_category_consensus=use_category_consensus, index=index,
+            use_category_consensus=use_category_consensus,
+            category_path_cn=category_path_cn, top_category_cn=top_category_cn,
+            index=index,
         )
         fallback["semantic_fallback"] = True
         return fallback
@@ -642,6 +716,8 @@ def search(query: str, limit: int = 20, page: int = 1,
         "category_consensus_applied": consensus_applied,
         "category_consensus_ids": consensus_ids,
         "category_consensus_names": consensus_names,
+        "ambiguous": bool(ambiguous_options),
+        "category_options": ambiguous_options,
         "processing_time_ms": kw_data.get("processingTimeMs"),
     }
 

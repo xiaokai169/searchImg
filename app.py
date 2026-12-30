@@ -641,6 +641,8 @@ def _text_search_from_request():
             sort=src.get('sort') or None,
             semantic_ratio=semantic_ratio,
             use_category_consensus=_parse_bool(src.get('category_consensus')),
+            category_path_cn=src.get('category_path_cn'),
+            top_category_cn=src.get('top_category_cn'),
         )
     except ValueError as ve:
         return None, ({"code": -1, "msg": str(ve)}, 400)
@@ -688,6 +690,8 @@ def api_text_search_ids():
             "page": data.get("page"),
             "mode": data.get("mode"),
             "semantic_ratio": data.get("semantic_ratio"),
+            "ambiguous": data.get("ambiguous", False),
+            "category_options": data.get("category_options") or [],
             "processing_time_ms": data.get("processing_time_ms"),
         }})
     except Exception as ex:
@@ -1025,6 +1029,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 .opts{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:8px;align-items:center;font-size:13px;color:#666}
 .opts select{padding:6px 10px;border:1px solid #d0d5dd;border-radius:8px;font-size:13px;background:#fff}
 .opts input[type=number]{width:90px;padding:6px 10px;border:1px solid #d0d5dd;border-radius:8px;font-size:13px}
+.cat-opts{display:none;margin:0 0 10px}
+.cat-opts select{padding:8px 12px;border:1px solid #e94560;border-radius:8px;font-size:14px;background:#fff;color:#333;min-width:280px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px;margin-top:14px}
 .card{background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.08);transition:transform .15s}
 .card:hover{transform:translateY(-2px)}
@@ -1062,6 +1068,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 <label>价格 <input id="pmin" type="number" placeholder="最低"> - <input id="pmax" type="number" placeholder="最高"></label>
 <label><input id="stock" type="checkbox"> 仅看有库存</label>
 </div>
+<div class="cat-opts" id="catOpts"></div>
 <div class="info-line" id="info"></div>
 <div id="res"></div>
 <div class="pager" id="pager"></div>
@@ -1073,11 +1080,32 @@ var pminEl=document.getElementById('pmin'),pmaxEl=document.getElementById('pmax'
 var stockEl=document.getElementById('stock');
 var res=document.getElementById('res'),info=document.getElementById('info');
 var pager=document.getElementById('pager');
+var catOpts=document.getElementById('catOpts');
 var curPage=1,curTotal=0,curLimit=20;
+var curCat=null;      // 跨品类下拉当前选中的大类 {field,value}；null=未选
+var curCatOpts=[];    // 当前 query 的跨品类候选（选中后仍保留，用于切换/取消）
 
 function esc(s){return String(s||'').replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
 
 function money(v){var n=Number(v||0);return n>0 ? '¥'+n.toFixed(2) : ''}
+
+function renderCatOpts(){
+  if(!curCatOpts.length){catOpts.innerHTML='';catOpts.style.display='none';return;}
+  var h='<select id="catSel"><option value="">检测到多个品类，请选择查看（当前：全部）</option>';
+  curCatOpts.forEach(function(o,i){
+    var sel=(curCat&&curCat.value===o.value)?' selected':'';
+    h+='<option value="'+i+'"'+sel+'>'+esc(o.label)+'（'+o.count+' 条）</option>';
+  });
+  h+='</select>';
+  catOpts.innerHTML=h;catOpts.style.display='block';
+  document.getElementById('catSel').onchange=function(e){
+    var v=e.target.value;
+    curCat=v===''?null:{field:curCatOpts[Number(v)].field,value:curCatOpts[Number(v)].value};
+    doSearch(1);
+  };
+}
+
+function newSearch(){curCat=null;curCatOpts=[];catOpts.innerHTML='';catOpts.style.display='none';doSearch(1);}
 
 async function doSearch(page){
   var q=qEl.value.trim();
@@ -1091,13 +1119,16 @@ async function doSearch(page){
   if(pminEl.value)p.set('price_min',pminEl.value);
   if(pmaxEl.value)p.set('price_max',pmaxEl.value);
   if(stockEl.checked)p.set('in_stock',1);
+  if(curCat)p.set(curCat.field,curCat.value);
   try{
     var r=await fetch('/api/text_search?'+p.toString());
     var j=await r.json();
     if(j.code!==0){res.innerHTML='<div class="empty">'+esc(j.msg||'搜索失败')+'</div>';return;}
     var d=j.data||{};
     curTotal=d.total||0;curLimit=d.limit||20;
-    info.textContent='共 '+curTotal+' 条结果 · 模式 '+d.mode+(d.semantic_fallback?'（关键词无结果，已自动语义回退）':'')+' · 耗时 '+(d.processing_time_ms||0)+'ms';
+    if(d.category_options&&d.category_options.length){curCatOpts=d.category_options;}
+    renderCatOpts();
+    info.textContent='共 '+curTotal+' 条结果'+(curCat?' · 品类：'+curCat.value:'')+' · 模式 '+d.mode+(d.semantic_fallback?'（关键词无结果，已自动语义回退）':'')+' · 耗时 '+(d.processing_time_ms||0)+'ms';
     var list=d.results||[];
     if(!list.length){res.innerHTML='<div class="empty">没有找到相关商品</div>';pager.innerHTML='';return;}
     var h='<div class="grid">';
@@ -1135,8 +1166,8 @@ function renderPager(){
   next.onclick=function(){doSearch(curPage+1)};
 }
 
-sb.addEventListener('click',function(){doSearch(1)});
-qEl.addEventListener('keydown',function(e){if(e.key==='Enter')doSearch(1)});
+sb.addEventListener('click',newSearch);
+qEl.addEventListener('keydown',function(e){if(e.key==='Enter')newSearch()});
 
 // 支持 /text?q=xxx 直接带参数打开
 var initQ=new URLSearchParams(location.search).get('q');

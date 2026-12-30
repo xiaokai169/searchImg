@@ -329,6 +329,18 @@ TEXT_SEARCH_CATEGORY_CONSENSUS_PATH_MIN_SHARE = 0.6  # 细类目路径主导占�
 #   加上兜底后 4/10 ≥ 0.35 且 4 > 机械设备 3 → 仍按 医疗器械与药品 过滤）。
 TEXT_SEARCH_CATEGORY_CONSENSUS_FALLBACK_SHARE = 0.35
 
+# 跨品类下拉（查询结果跨多个品类时，把候选顶层大类返回给前端让用户点选，选完按类目过滤重搜）：
+# 对结果集按 top_category_cn 做 facet 统计，判歧义的条件：
+#   - 命中数 >= MIN_COUNT 的顶层大类 >= 2 个；
+#   - 且第二大类命中数 / 第一大类命中数 >= SECOND_RATIO（第二类太小就不打扰用户，如只差 1 条噪声）。
+# 实测（生产数据）：插座 → 家居家具 13 / 装饰装修 8（歧义）；充电器 → 电子产品 7 / 电气设备与耗材 3（歧义）；
+# 电源 → 电气设备与耗材 17 / 医疗器械与药品 7 / …（歧义）；手机 / 空调 / 椅子 → 单一类目（不弹）。
+# 前端选中后传 category_path_cn / top_category_cn 过滤参数重搜（见 text_search.build_filter）。
+TEXT_SEARCH_AMBIGUOUS_ENABLED = True
+TEXT_SEARCH_AMBIGUOUS_MIN_COUNT = 2       # 候选大类至少有几条命中才进下拉
+TEXT_SEARCH_AMBIGUOUS_SECOND_RATIO = 0.2  # 第二大类/第一大类 >= 此值才算歧义
+TEXT_SEARCH_AMBIGUOUS_MAX_OPTIONS = 5     # 下拉最多给几个候选大类
+
 # 类目名匹配的最小命中数：查询词能直接对上标准类目名（如 手机→电子产品/手机）时，
 # 先在该类目下数一下有多少关键词命中，>= 这个数才采纳这个类型（防误匹配：
 # 如「背包」会匹配到只有 2 件的 背包及电脑包，实际背包多在 运动户外箱包），

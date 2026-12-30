@@ -45,6 +45,12 @@ QUERIES = [
     {"q": "平板", "path": "电子产品", "top_ids": [2658, 2659, 2660, 4995]},
 ]
 
+# 跨品类下拉回归：
+#   应返回 category_options（结果跨多个顶层大类、无单一主导）；
+#   不应弹下拉（共识已定到单一品类，或第二大类太小）。
+AMBIGUOUS_QUERIES = ["插座", "电源", "充电器"]
+UNAMBIGUOUS_QUERIES = ["手机", "空调", "椅子", "瓷砖"]
+
 
 def run_one(base: str, q: str, limit: int, top_k: int) -> dict:
     r = requests.get(f"{base.rstrip('/')}/api/text_search",
@@ -55,6 +61,54 @@ def run_one(base: str, q: str, limit: int, top_k: int) -> dict:
         raise RuntimeError(f"接口错误: {payload}")
     data = payload["data"]
     return data
+
+
+def check_ambiguous_queries(base: str, limit: int) -> list[str]:
+    """跨品类下拉回归：返回问题列表（空 = 全部通过）"""
+    problems = []
+    print("\n===== 跨品类下拉 =====")
+    for q in AMBIGUOUS_QUERIES:
+        try:
+            data = run_one(base, q, limit, 5)
+        except Exception as e:
+            problems.append(f"{q}: 请求失败 {e}")
+            print(f"{q}: [ERR] {e}")
+            continue
+        opts = data.get("category_options") or []
+        if not data.get("ambiguous") or len(opts) < 2:
+            problems.append(f"{q}: 应返回跨品类候选，实际 ambiguous={data.get('ambiguous')} options={opts}")
+            print(f"{q:<8} 未返回候选 ⚠ (ambiguous={data.get('ambiguous')})")
+            continue
+        # 选第一个候选再搜：结果应全部落在该大类
+        opt = opts[0]
+        ok, d2 = False, {}
+        try:
+            r = requests.get(f"{base.rstrip('/')}/api/text_search",
+                             params={"q": q, "limit": limit,
+                                     opt["field"]: opt["value"]}, timeout=30)
+            d2 = r.json().get("data") or {}
+            hits = d2.get("results") or []
+            ok = bool(hits) and all(h.get("top_category_cn") == opt["value"] for h in hits)
+        except Exception as e:
+            print(f"{q}: 选中后重搜失败 {e}")
+        print(f"{q:<8} options={[(o['label'], o['count']) for o in opts]} "
+              f"→ 选「{opt['label']}」后 total={d2.get('total', 0)} "
+              f"{'✅' if ok else '⚠ 结果与所选大类不一致'}")
+        if not ok:
+            problems.append(f"{q}: 选「{opt['label']}」后结果未全部落在该大类")
+    for q in UNAMBIGUOUS_QUERIES:
+        try:
+            data = run_one(base, q, limit, 5)
+        except Exception as e:
+            problems.append(f"{q}: 请求失败 {e}")
+            print(f"{q}: [ERR] {e}")
+            continue
+        opts = data.get("category_options") or []
+        print(f"{q:<8} ambiguous={data.get('ambiguous')} "
+              f"options={[(o['label'], o['count']) for o in opts]}")
+        if data.get("ambiguous"):
+            problems.append(f"{q}: 不应返回跨品类候选，实际 options={opts}")
+    return problems
 
 
 def main() -> None:
@@ -129,6 +183,12 @@ def main() -> None:
         print(f"待改进 query {len(problems)} 条: {problems}")
     else:
         print("全部达标 ✅")
+
+    amb_problems = check_ambiguous_queries(args.base, args.limit)
+    if amb_problems:
+        print(f"跨品类下拉问题 {len(amb_problems)} 条: {amb_problems}")
+    else:
+        print("跨品类下拉校验 ✅")
 
 
 if __name__ == "__main__":
