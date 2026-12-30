@@ -1154,7 +1154,7 @@ function localHistoryMatches(q){
   Object.keys(hist).forEach(function(t){
     var e=hist[t];
     if(!e||e.hidden)return;
-    if(t.toLowerCase().indexOf(qc)!==0)return;
+    if(t.toLowerCase().indexOf(qc)<0)return;   // 包含匹配：输入的字在词的中间也算
     arr.push({t:t,count:e.count||0,last:e.last||0});
   });
   arr.sort(function(a,b){return (b.count-a.count)||(b.last-a.last)||(a.t.length-b.t.length);});
