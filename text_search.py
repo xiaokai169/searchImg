@@ -371,7 +371,7 @@ def suggest_terms(prefix: str, limit: int = 10, index: str | None = None) -> lis
         try:
             data = _request("POST", f"/indexes/{idx}/search", {
                 "q": p,
-                "limit": 50,
+                "limit": 200,   # 前缀词在相关性排序里可能靠后（如「椅」→ 标题「椅子」排到 90+）
                 "matchingStrategy": "all",
                 "attributesToSearchOn": ["title", "title_cn"],
                 "attributesToRetrieve": ["title", "title_cn"],
