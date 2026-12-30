@@ -198,6 +198,12 @@ def _catalog():
     return cats, by_id, by_en, by_cn
 
 
+def list_categories() -> list[dict]:
+    """清洗后的全部标准类目（只读，供输入补全等场景使用）"""
+    cats, _, _, _ = _catalog()
+    return cats
+
+
 def match_categories_by_name(query: str) -> list[dict]:
     """按查询词匹配标准类目名，作为「先匹配类型」的第一信号。
 

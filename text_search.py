@@ -317,6 +317,82 @@ def _ambiguous_top_options(idx: str, query: str, filt: str) -> list[dict]:
     ]
 
 
+# 输入补全：从商品标题抽短词时的分隔符（取第一段），超长词直接丢弃
+_SUGGEST_SPLIT_RE = re.compile(r"[/\\|｜,，、;；:：+＋(（\[【\-—–\s]+")
+_SUGGEST_TERM_MAX_LEN = 16
+
+
+def _leading_term(title: str) -> str:
+    """从商品标题抽补全短词：取第一个分隔符前的部分（如「无人机 油电混合 …」→「无人机」）"""
+    t = _SUGGEST_SPLIT_RE.split(str(title or "").strip(), 1)[0].strip()
+    return t if t and len(t) <= _SUGGEST_TERM_MAX_LEN else ""
+
+
+def suggest_terms(prefix: str, limit: int = 10, index: str | None = None) -> list[str]:
+    """输入框前缀补全词（实时部分；历史词 + 选中次数 + 删除隐藏在前端 localStorage 维护）。
+
+    两个来源，按优先级去重合并：
+      1) 标准类目名（category_clean 目录，中文/英文前缀匹配，短词优先）——
+         如「手」→ 手机 / 手表 / 手机配件；
+      2) 商品标题短词（Meili 按前缀召回标题，取第一个分隔符前的词，按命中频次降序）——
+         如「洗」→ 洗墙灯、洗衣机…（类目名覆盖不到的日常词靠这个补）。
+    """
+    p = str(prefix or "").strip()
+    if not p:
+        return []
+    limit = max(1, min(int(limit or 10), 20))
+    p_cf = p.casefold()
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(term: str) -> None:
+        t = str(term or "").strip()
+        if not t or t.casefold() in seen:
+            return
+        seen.add(t.casefold())
+        out.append(t)
+
+    # 1) 标准类目名
+    try:
+        from category_clean import list_categories
+        cat_hits = []
+        for c in list_categories():
+            cn, en = c.get("name_cn") or "", c.get("name_en") or ""
+            if (cn and cn.startswith(p)) or (en and en.casefold().startswith(p_cf)):
+                cat_hits.append(cn if cn.startswith(p) else en)
+        for t in sorted(dict.fromkeys(cat_hits), key=lambda s: (len(s), s))[:6]:
+            add(t)
+    except Exception:
+        pass
+
+    # 2) 商品标题短词（按命中频次）
+    if len(out) < limit:
+        idx = index or MEILI_PRODUCTS_INDEX
+        try:
+            data = _request("POST", f"/indexes/{idx}/search", {
+                "q": p,
+                "limit": 50,
+                "matchingStrategy": "all",
+                "attributesToSearchOn": ["title", "title_cn"],
+                "attributesToRetrieve": ["title", "title_cn"],
+            }, timeout=30)
+        except Exception:
+            data = {}
+        counts: Counter = Counter()
+        for h in data.get("hits", []):
+            for field in ("title_cn", "title"):
+                term = _leading_term(h.get(field))
+                if term and term.casefold().startswith(p_cf):
+                    counts[term] += 1
+        for term, _cnt in sorted(counts.items(),
+                                 key=lambda kv: (-kv[1], len(kv[0]), kv[0])):
+            if len(out) >= limit:
+                break
+            add(term)
+
+    return out[:limit]
+
+
 def _category_clause(ids, names) -> str:
     """类目集合 → Meilisearch filter 子句（category_id / category_name 用 OR 合并）"""
     clauses = []

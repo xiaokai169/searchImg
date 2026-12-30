@@ -698,6 +698,33 @@ def api_text_search_ids():
         return jsonify({"code": -1, "msg": str(ex)}), 500
 
 
+@app.route('/api/text_suggest', methods=['POST', 'GET'])
+@_guard
+def api_text_suggest():
+    """输入框前缀补全（实时部分）：标准类目名 + 商品标题短词。
+
+    参数: q* 前缀; limit(默认10, 最大20)
+    返回: {"code":0,"data":{"q":"手","suggestions":["手机","手表","手机配件",...]}}
+    历史词 / 选中次数 / 删除隐藏由前端 localStorage 维护，不经过本接口。
+    """
+    try:
+        src = request.args if request.method == 'GET' else (
+            request.get_json(silent=True) or request.form)
+        q = str(src.get('q') or '').strip()
+        try:
+            limit = int(src.get('limit', 10) or 10)
+        except (TypeError, ValueError):
+            limit = 10
+        limit = max(1, min(limit, 20))
+        if not q:
+            return jsonify({"code": 0, "data": {"q": q, "suggestions": []}})
+        from text_search import suggest_terms
+        return jsonify({"code": 0, "data": {
+            "q": q, "suggestions": suggest_terms(q, limit=limit)}})
+    except Exception as ex:
+        return jsonify({"code": -1, "msg": str(ex)}), 500
+
+
 # ==================== Web 搜索界面 ====================
 
 _HTML = """<!DOCTYPE html>
@@ -1026,6 +1053,12 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 .sbox input:focus{border-color:#0f3460}
 .sbox button{padding:0 26px;background:#0f3460;color:#fff;border:none;border-radius:8px;font-size:15px;cursor:pointer}
 .sbox button:disabled{opacity:.4;cursor:not-allowed}
+.sug{display:none;margin:-8px 0 12px;background:#fff;border:1px solid #d0d5dd;border-radius:8px;box-shadow:0 4px 12px rgba(0,0,0,.08);overflow:hidden}
+.sug-item{display:flex;align-items:center;padding:8px 14px;font-size:14px;color:#333;cursor:pointer}
+.sug-item:hover,.sug-item.on{background:#f0f4ff}
+.sug-item .sug-text{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sug-item .sug-del{color:#bbb;font-size:16px;line-height:1;padding:0 2px 2px 10px;cursor:pointer}
+.sug-item .sug-del:hover{color:#e94560}
 .opts{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:8px;align-items:center;font-size:13px;color:#666}
 .opts select{padding:6px 10px;border:1px solid #d0d5dd;border-radius:8px;font-size:13px;background:#fff}
 .opts input[type=number]{width:90px;padding:6px 10px;border:1px solid #d0d5dd;border-radius:8px;font-size:13px}
@@ -1057,6 +1090,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 <input id="q" type="search" placeholder="输入搜索词，如：无人机 / drone / 椅子" autofocus>
 <button id="sb">搜索</button>
 </div>
+<div class="sug" id="sug"></div>
 <div class="opts">
 <select id="sort">
 <option value="">默认排序</option>
@@ -1089,6 +1123,75 @@ function esc(s){return String(s||'').replace(/[&<>"']/g,function(c){return {'&':
 
 function money(v){var n=Number(v||0);return n>0 ? '¥'+n.toFixed(2) : ''}
 
+// ====== 输入补全：历史词（localStorage，按选中次数加权）+ 实时补全词（/api/text_suggest）======
+var sugEl=document.getElementById('sug');
+var SUG_KEY='textSearchSuggestV1';
+var hist={};        // term -> {count, last, hidden}
+var sugList=[];     // 当前下拉里的候选词
+var sugIdx=-1;      // 键盘高亮下标
+var sugTimer=null,sugSeq=0;
+try{hist=JSON.parse(localStorage.getItem(SUG_KEY)||'{}')||{};}catch(e){hist={};}
+function saveHist(){try{localStorage.setItem(SUG_KEY,JSON.stringify(hist));}catch(e){}}
+function recordSearch(term){
+  var t=String(term||'').trim();
+  if(!t)return;
+  var e=hist[t]||{count:0,last:0,hidden:false};
+  e.count=(e.count||0)+1;e.last=Date.now();e.hidden=false;
+  hist[t]=e;saveHist();
+}
+function hideSug(){sugEl.style.display='none';sugEl.innerHTML='';sugList=[];sugIdx=-1;}
+function renderSug(list){
+  sugList=list;sugIdx=-1;
+  if(!list.length){hideSug();return;}
+  var h='';
+  list.forEach(function(t,i){
+    h+='<div class="sug-item" data-i="'+i+'"><span class="sug-text">'+esc(t)+'</span><span class="sug-del" title="以后不再提示">×</span></div>';
+  });
+  sugEl.innerHTML=h;sugEl.style.display='block';
+}
+function localHistoryMatches(q){
+  var qc=q.toLowerCase(),arr=[];
+  Object.keys(hist).forEach(function(t){
+    var e=hist[t];
+    if(!e||e.hidden)return;
+    if(t.toLowerCase().indexOf(qc)!==0)return;
+    arr.push({t:t,count:e.count||0,last:e.last||0});
+  });
+  arr.sort(function(a,b){return (b.count-a.count)||(b.last-a.last)||(a.t.length-b.t.length);});
+  return arr.map(function(x){return x.t;});
+}
+function fetchSuggest(q){
+  var seq=++sugSeq;
+  var local=localHistoryMatches(q);
+  fetch('/api/text_suggest?q='+encodeURIComponent(q)+'&limit=10').then(function(r){return r.json();}).then(function(j){
+    if(seq!==sugSeq)return;
+    var remote=(j&&j.code===0&&j.data&&j.data.suggestions)||[];
+    var merged=local.slice(0,10),seen={};
+    merged.forEach(function(t){seen[t.toLowerCase()]=1;});
+    for(var i=0;i<remote.length&&merged.length<10;i++){
+      var t=String(remote[i]||''),k=t.toLowerCase();
+      if(!k||seen[k])continue;
+      var e=hist[t];
+      if(e&&e.hidden)continue;   // 点过删除的词不再出现（除非手动重新输入）
+      seen[k]=1;merged.push(t);
+    }
+    renderSug(merged);
+  }).catch(function(){
+    if(seq===sugSeq)renderSug(local.slice(0,10));
+  });
+}
+function selectSuggestion(term){
+  qEl.value=term;
+  hideSug();
+  recordSearch(term);
+  curCat=null;curCatOpts=[];catOpts.innerHTML='';catOpts.style.display='none';
+  doSearch(1);
+}
+function highlightSug(){
+  var items=sugEl.querySelectorAll('.sug-item');
+  for(var i=0;i<items.length;i++)items[i].classList.toggle('on',i===sugIdx);
+}
+
 function renderCatOpts(){
   if(!curCatOpts.length){catOpts.innerHTML='';catOpts.style.display='none';return;}
   var h='<select id="catSel"><option value="">检测到多个品类，请选择查看（当前：全部）</option>';
@@ -1105,7 +1208,13 @@ function renderCatOpts(){
   };
 }
 
-function newSearch(){curCat=null;curCatOpts=[];catOpts.innerHTML='';catOpts.style.display='none';doSearch(1);}
+function newSearch(){
+  curCat=null;curCatOpts=[];catOpts.innerHTML='';catOpts.style.display='none';
+  var q=qEl.value.trim();
+  if(q)recordSearch(q);
+  hideSug();
+  doSearch(1);
+}
 
 async function doSearch(page){
   var q=qEl.value.trim();
@@ -1167,7 +1276,39 @@ function renderPager(){
 }
 
 sb.addEventListener('click',newSearch);
-qEl.addEventListener('keydown',function(e){if(e.key==='Enter')newSearch()});
+qEl.addEventListener('input',function(){
+  var v=qEl.value.trim();
+  if(!v){hideSug();return;}
+  var e=hist[v];
+  if(e&&e.hidden){e.hidden=false;saveHist();}   // 手动重新输入了被删除的词 → 恢复显示
+  clearTimeout(sugTimer);
+  sugTimer=setTimeout(function(){fetchSuggest(v);},150);
+});
+qEl.addEventListener('keydown',function(e){
+  if(sugList.length){
+    if(e.key==='ArrowDown'){e.preventDefault();sugIdx=(sugIdx+1)%sugList.length;highlightSug();return;}
+    if(e.key==='ArrowUp'){e.preventDefault();sugIdx=(sugIdx-1+sugList.length)%sugList.length;highlightSug();return;}
+    if(e.key==='Enter'&&sugIdx>=0&&sugList[sugIdx]){e.preventDefault();selectSuggestion(sugList[sugIdx]);return;}
+  }
+  if(e.key==='Escape'){hideSug();return;}
+  if(e.key==='Enter')newSearch();
+});
+qEl.addEventListener('blur',function(){setTimeout(hideSug,150);});
+sugEl.addEventListener('mousedown',function(e){
+  var item=e.target.closest?e.target.closest('.sug-item'):null;
+  if(!item)return;
+  e.preventDefault();   // 保住输入框焦点，避免 blur 先触发
+  var term=sugList[Number(item.getAttribute('data-i'))];
+  if(!term)return;
+  if(e.target.classList.contains('sug-del')){
+    // 删除：这个词以后不再出现在补全下拉里（手动在输入框重新输入该词才恢复）
+    var ent=hist[term]||{count:0,last:0,hidden:false};
+    ent.hidden=true;hist[term]=ent;saveHist();
+    fetchSuggest(qEl.value.trim());
+    return;
+  }
+  selectSuggestion(term);
+});
 
 // 支持 /text?q=xxx 直接带参数打开
 var initQ=new URLSearchParams(location.search).get('q');
